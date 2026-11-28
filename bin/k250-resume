@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# k250-resume — undo `k250-zero` on a RUNNING session.
+#
+# The pattern climbs back to its own level; the driver was never stopped, so
+# nothing is re-negotiated and the ceiling is unchanged. If the run had already
+# ended there is no driver to answer, and this does nothing at all rather than
+# starting anything — exit 2 says so.
+#
+#     k250-zero      power to 0, link held
+#     k250-resume    back to the pattern's own level
+#     k250-stop      the KILL — zeroes and ends the run
+SELF="${BASH_SOURCE[0]}"
+if readlink -f "$SELF" >/dev/null 2>&1; then
+  SELF="$(readlink -f "$SELF")"
+else
+  while [ -L "$SELF" ]; do
+    _t="$(readlink "$SELF")"
+    case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
+  done
+  SELF="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)/$(basename "$SELF")"
+fi
+HERE="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd || echo "${K250_DIR:-$HOME/k250-forge}")"
+DIR="${K250_DIR:-$HERE}"
+PY="${K250_PY:-$DIR/venv/bin/python}"
+if [ ! -f "$DIR/k250_control.py" ]; then
+  echo "k250-resume: CANNOT RUN — k250_control.py not found in $DIR" >&2
+  exit 1
+fi
+[ -x "$PY" ] || PY="$(command -v python3)"
+exec "$PY" "$DIR/k250_control.py" resume "$@"

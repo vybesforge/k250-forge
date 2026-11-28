@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# k250-level — move a RUNNING session to a new level, without a restart.
+#
+#     k250-level 32          ch1 to 32%
+#     k250-level 45 --channel 2
+#
+# The pattern keeps its SHAPE; the whole wave moves so its designed peak sits at
+# the new number. The session, the link and the run are all untouched.
+#
+# The session's ceiling is not negotiable from here: a level above it is clamped
+# by the driver, and this tool cannot raise it. Exit 0 = the driver did it.
+# Exit 2 = NO DRIVER ANSWERED: nothing was sent, power is unchanged.
+SELF="${BASH_SOURCE[0]}"
+if readlink -f "$SELF" >/dev/null 2>&1; then
+  SELF="$(readlink -f "$SELF")"
+else
+  while [ -L "$SELF" ]; do
+    _t="$(readlink "$SELF")"
+    case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
+  done
+  SELF="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)/$(basename "$SELF")"
+fi
+HERE="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd || echo "${K250_DIR:-$HOME/k250-forge}")"
+DIR="${K250_DIR:-$HERE}"
+PY="${K250_PY:-$DIR/venv/bin/python}"
+if [ ! -f "$DIR/k250_control.py" ]; then
+  echo "k250-level: CANNOT RUN — k250_control.py not found in $DIR" >&2
+  echo "  nothing was sent to the box; power is UNCHANGED." >&2
+  exit 1
+fi
+[ -x "$PY" ] || {
+  if command -v python3 >/dev/null && python3 -c "import bleak" 2>/dev/null; then
+    PY="$(command -v python3)"
+  else
+    echo "k250: no venv available in $DIR" >&2
+    exit 1
+  fi
+}
+exec "$PY" "$DIR/k250_control.py" level "$@"

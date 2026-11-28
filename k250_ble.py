@@ -9,6 +9,7 @@ Usage:
 """
 import asyncio
 import json
+import os
 import sys
 
 # bleak is imported INSIDE the functions that touch the radio. It costs ~76 ms to
@@ -86,7 +87,22 @@ def _matches(dev, adv=None):
     return bool(dev.name and "Kx250" in dev.name)
 
 
-async def find(timeout=12.0, address=None):
+def _find_timeout(default=12.0):
+    """Discovery window, overridable per call site with K250_FIND_TIMEOUT.
+
+    The box only advertises while it is awake AND parked on Options -> Remote
+    App Control, so it drops off the air a minute or two after a wake. A hard
+    12 s window loses the race whenever the wearer is still walking to the box;
+    a scene then fails on discovery even though everything else is ready. The
+    env var lets a driver wait patiently instead of failing and retrying.
+    """
+    try:
+        return max(1.0, float(os.environ.get("K250_FIND_TIMEOUT") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+async def find(timeout=None, address=None):
     """Return the box the MOMENT it answers; blind scan only as a fallback.
 
     This used to be a flat `BleakScanner.discover(timeout=12)`, and a discovery
@@ -104,6 +120,7 @@ async def find(timeout=12.0, address=None):
     before.
     """
     from bleak import BleakScanner          # lazy: see the note at the top of this file
+    timeout = _find_timeout() if timeout is None else float(timeout)
     want = (address or "").upper() or None
 
     def ok(d, a):

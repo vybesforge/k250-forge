@@ -11,6 +11,56 @@ happened is part of the record.
 
 ---
 
+## v4.1.0 — mid-scene control: zero without ending the session
+
+**The problem.** The driver had exactly one way to drop power: **stop**, which killed
+the run. That is right for *end this* and completely wrong for the beat between two
+beats, where the point is to drop power to zero and bring it back **without** tearing
+down the BLE link and the session. One button was doing two jobs, and the wrong one
+was winning.
+
+The box has exactly **one** BLE link and the running driver owns it, so a mid-scene
+change cannot be a second BLE client — it has to be a *message* to the process that
+already holds the link.
+
+**Added** — `k250_control.py`, the control channel. It writes a command to
+`control.json`; the driver's `watch_control()` task reads it, acts, and writes an
+**ack tied to the seq that asked**. That tie is the whole point: it makes *"the driver
+did it"* distinguishable from *"nobody was listening"*, and only one of those means the
+box is at zero.
+
+| command | axis | what it does |
+|---|---|---|
+| `zero` / `resume` | power | `PW=0` on every live channel, **link held**, run continues |
+| `level N` | POWER | moves the wave's shape so its peak lands on N — the ceiling still clamps it |
+| `speed N` / `--auto` | MA | locks the *character*; a sweeping wave can no longer undo it |
+| `pattern NAME` | the wave | swaps the **driver's own** waveform mid-run |
+| `kill` | — | zero **and** end the run |
+
+`bin/k250-zero`, `k250-resume`, `k250-level`, `k250-speed`, `k250-pattern` wrap them.
+`tests/test_control_pause.py` covers it (45 checks).
+
+**`pattern` is not the box's pattern.** v2 firmware refuses pattern (`PA`) writes over
+BLE entirely — its slot is set by hand on the device. `pattern` swaps the stream of
+`PW` values the driver sends, which is ours.
+
+**Fixed**
+
+- **A stale control command was obeyed by the next run.** The control file persists on
+  disk, so a fresh driver read the last thing said to its *predecessor* — a brand-new
+  block began life already paused at zero. Commands older than the run are now ignored.
+- **A successful `pattern` swap exited 1** (missing from the accepted-ack list). Exit
+  codes are the contract callers check; a good result must not look like a failure.
+- **Discovery had a hard-coded 12 s window** (`k250_ble.find`). The box only advertises
+  awake *and* on Options → Remote App Control, so it drops off the air a minute after a
+  wake: the fixed window loses the race whenever the wearer is still walking to the box,
+  and the scene fails on discovery with everything else ready. Now `K250_FIND_TIMEOUT`.
+
+**Scrubbed.** Operator paths and names were taken out of this project's history in the
+same pass (`/home/user` → `/home/user`, the wearer's name removed, and every commit
+re-authored to the project identity). Same reasoning as v3.2.18: this repository is
+read by people who are not the person who wired the box.
+
 ## v4.0.2 — 2026-11-28
 
 ### Added — the held-link controller arrives (upstreamed from the bench)

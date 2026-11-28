@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# k250-pattern — swap the DRIVER'S OWN wave mid-run, without a restart.
+#
+#     k250-pattern tease     the driver starts sending `tease` for the time left
+#     k250-pattern --list    print the waves this driver knows
+#
+# THIS IS NOT THE BOX'S PATTERN. On v2 firmware the box refuses pattern (PA)
+# writes over BLE entirely — its own slot is set by hand on the device, and
+# nothing here changes it. What this swaps is the driver's local waveform, the
+# stream of PW values it sends. That is ours and it is swappable live.
+#
+# The session's clock does not reset: a swap changes what he feels for the time
+# remaining, and the run keeps its deadline, its ceiling and its link.
+#
+# Exit 0 = the driver did it. Exit 2 = NO DRIVER ANSWERED: nothing was sent.
+SELF="${BASH_SOURCE[0]}"
+if readlink -f "$SELF" >/dev/null 2>&1; then
+  SELF="$(readlink -f "$SELF")"
+else
+  while [ -L "$SELF" ]; do
+    _t="$(readlink "$SELF")"
+    case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
+  done
+  SELF="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)/$(basename "$SELF")"
+fi
+HERE="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd || echo "${K250_DIR:-$HOME/k250-forge}")"
+DIR="${K250_DIR:-$HERE}"
+PY="${K250_PY:-$DIR/venv/bin/python}"
+if [ ! -f "$DIR/k250_control.py" ]; then
+  echo "k250-pattern: CANNOT RUN — k250_control.py not found in $DIR" >&2
+  echo "  nothing was sent; the box is UNCHANGED." >&2
+  exit 1
+fi
+[ -x "$PY" ] || PY="$(command -v python3)"
+exec "$PY" "$DIR/k250_control.py" pattern "$@"

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# k250-speed — lock the CHARACTER of a RUNNING session, without a restart.
+#
+#     k250-speed 4000     ch1 character locked (higher = slower beat, 0 = buzz)
+#     k250-speed --auto   release the lock; the wave drives character again
+#
+# Speed here is MA (Multi Adjust) — the character axis, NOT the level. It is what
+# makes a press into a thump and a thump into a buzz. A pattern normally sweeps
+# it; locking it overrides the sweep, because a wave that kept re-writing it
+# would quietly undo the decision on its next tick.
+#
+# The limit file still caps it: a value past the frequency ceiling is clamped.
+# Exit 0 = the driver did it. Exit 2 = NO DRIVER ANSWERED: nothing was sent.
+SELF="${BASH_SOURCE[0]}"
+if readlink -f "$SELF" >/dev/null 2>&1; then
+  SELF="$(readlink -f "$SELF")"
+else
+  while [ -L "$SELF" ]; do
+    _t="$(readlink "$SELF")"
+    case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
+  done
+  SELF="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)/$(basename "$SELF")"
+fi
+HERE="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd || echo "${K250_DIR:-$HOME/k250-forge}")"
+DIR="${K250_DIR:-$HERE}"
+PY="${K250_PY:-$DIR/venv/bin/python}"
+if [ ! -f "$DIR/k250_control.py" ]; then
+  echo "k250-speed: CANNOT RUN — k250_control.py not found in $DIR" >&2
+  echo "  nothing was sent; the box is UNCHANGED." >&2
+  exit 1
+fi
+[ -x "$PY" ] || PY="$(command -v python3)"
+exec "$PY" "$DIR/k250_control.py" speed "$@"

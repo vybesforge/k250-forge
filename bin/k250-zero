@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# k250-zero — drop a RUNNING session to zero WITHOUT ending it.
+#
+# This is NOT the stop. It holds power at 0 on every live channel and keeps the
+# BLE link and the session alive, so the driver can bring him back with
+# `k250-resume` a second later. Use it between beats, or whenever you want him
+# at nothing without tearing the scene down.
+#
+#     k250-zero      power to 0, link held, session alive
+#     k250-resume    back to the pattern's own level
+#     k250-stop      the KILL — zeroes and ends the run
+#
+# Exit 0 = the running driver did it. Exit 2 = NO DRIVER ANSWERED: nothing was
+# sent to the box, because nothing owned the link to send it. If you need power
+# at zero and no driver is running, that is `k250-stop` (it connects and kills).
+SELF="${BASH_SOURCE[0]}"
+if readlink -f "$SELF" >/dev/null 2>&1; then
+  SELF="$(readlink -f "$SELF")"
+else
+  while [ -L "$SELF" ]; do
+    _t="$(readlink "$SELF")"
+    case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
+  done
+  SELF="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)/$(basename "$SELF")"
+fi
+HERE="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd || echo "${K250_DIR:-$HOME/k250-forge}")"
+DIR="${K250_DIR:-$HERE}"
+PY="${K250_PY:-$DIR/venv/bin/python}"
+if [ ! -f "$DIR/k250_control.py" ]; then
+  echo "k250-zero: CANNOT RUN — k250_control.py not found in $DIR" >&2
+  echo "  nothing was sent to the box; power is UNCHANGED." >&2
+  exit 1
+fi
+[ -x "$PY" ] || {
+  if command -v python3 >/dev/null && python3 -c "import bleak" 2>/dev/null; then
+    PY="$(command -v python3)"
+  else
+    echo "k250: no venv available in $DIR" >&2
+    exit 1
+  fi
+}
+exec "$PY" "$DIR/k250_control.py" zero "$@"
