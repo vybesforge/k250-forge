@@ -26,6 +26,15 @@ spec = importlib.util.spec_from_file_location("k250_launcher", os.path.join(ROOT
 L = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(L)
 
+# ROUTING is this test's subject. The limits contract — a level above the ceiling
+# is REFUSED, not overridden — belongs to test_launcher_limits.py, and it now bites
+# here: the shipped limits.json ships at 5%, so the level this test drives (20%) was
+# refused before `_run_pattern` ever reached the routing branch. (It was written when
+# the bench's live limits.json sat far higher, so it passed on the author's box and
+# was red against the shipped default — a check lying about itself.) Lift the ceiling
+# for the duration of the test so it tests what it says it tests.
+L._power_ceiling = lambda: 100.0
+
 PASS = 0
 
 

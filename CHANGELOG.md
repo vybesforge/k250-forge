@@ -11,6 +11,51 @@ happened is part of the record.
 
 ---
 
+## v4.0.1 — 2026-11-28
+
+### Fixed — a stop is CONFIRMED, and the BLE reader can no longer wedge
+
+Two gaps an external review of the V2 skill (which bundles this engine) turned up in
+code shared from here. Both are the same shape: a safety claim made from the wrong
+witness.
+
+**`k250_stop.py` called the box stopped because we had SENT the command.** It wrote
+`PW=0` to every plugged channel, slept half a second, printed `STOPPED: … written`
+and exited 0 — whether or not the box had answered. `PW` never appears in a read-all
+(the box answers the read-all without it and only *echoes* PW when it is written), so
+the only witness is that echo: a report FROM the box, not a report about ourselves.
+The tool now clears `last`, re-sends the zero and waits for the echo, and exits 1
+(UNCONFIRMED, with the physical power-off instruction) when none arrives. Re-sending
+`PW=0` can never raise power, so retrying while we wait is safe.
+
+**`k250_ble.py` could wedge on a malformed notification.** The reader appended every
+packet to a buffer and cleared it only when the WHOLE buffer parsed — so one frame
+that could never parse (junk on the wire, or a lost opening brace) sat in front of
+every later frame: nothing parsed again and `last` froze at the last good state, with
+the driver confidently reporting a box that had moved on. A silently stale reading is
+the state the skill forbids acting on. `_take_object()` now re-syncs to the LAST `{`,
+drops junk that holds no brace at all, caps the buffer so it cannot grow unbounded,
+and returns the newest object when two arrive together. A frame merely split across
+packets still just waits, as before.
+
+Both are pinned by new suites. `tests/test_stop_confirm.py` drives the real `main()`
+against a stub BLE client that echoes the write back (exit 0, "confirmed by the box"),
+stays silent (exit 1, UNCONFIRMED) or answers a non-zero power (exit 1).
+`tests/test_ble_resync.py` pins the buffer behaviour, including the junk-prefix case
+that used to wedge the reader.
+
+### Also — the routing suite was red against the shipped default
+
+`tests/test_launcher_routing.py` drove a 20% run in AI mode, but the shipped
+`limits.json` ceiling is 5%, so `_run_pattern` refused the run before it ever reached
+the routing branch the suite exists to test. It passed on the bench — where the live
+limits file sits far higher — and lied on a fresh clone, which is the failure mode
+this repo keeps finding. It now lifts the ceiling for its own run (routing is its
+subject; the limits contract is `test_launcher_limits.py`'s). The suite is green
+again: 26 of 26.
+
+---
+
 ## v3.9.0 — 2026-11-09
 
 ### Added — the `hr_follow` pattern: POWER *and* SPEED ride your heart rate
