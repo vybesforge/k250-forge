@@ -11,6 +11,36 @@ happened is part of the record.
 
 ---
 
+## v4.0.2 — 2026-11-28
+
+### Added — the held-link controller arrives (upstreamed from the bench)
+
+The controller on the bench box had drifted 110 lines ahead of this repo. Upstreamed:
+
+- **Every connection starts safe.** `hold_link` writes `PW=0` on connect — and on recovery —
+  before anything else. Queued power is never replayed onto a fresh link.
+- **The firmware wait is patient and re-asks.** `FV` is polled across the reader loop with
+  `READ_ALL` re-sent every ~3 s up to 12 s, and a miss raises
+  `READ TIMEOUT: no firmware field; not a version rejection` instead of the older single-shot
+  read that could refuse a perfectly good box.
+- **State is merged, not replaced.** `_write_state` keeps the owner's previous firmware/channel
+  evidence when a partial notification arrives, so `/status` no longer blanks fields mid-run.
+- **Probe parsing takes the last `BOX` line.** A probe that prints several lines no longer reads
+  the wrong one; a present-but-addressless probe is still treated as not-present.
+
+Covered by a new suite: `tests/test_ctl_ownership.py`.
+
+### Fixed — the Windows stop no longer kills its own process listing
+
+`k250_stop.py`'s PowerShell listing filtered on the command line alone. The `powershell` process
+running that very query has `k250_play|k250_show` in *its own* command line, so it matched
+itself — the stop tried to kill the query it had just run (`WinError 87`, "process already
+exited"). It now also requires `$_.Name -match 'python'` and passes `-ErrorAction
+SilentlyContinue`. This is the version the V2 bundle has carried all along; the engine root never
+got it, so the v4.0.1 Windows ZIP shipped without it.
+
+---
+
 ## v4.0.1 — 2026-11-28
 
 ### Fixed — a stop is CONFIRMED, and the BLE reader can no longer wedge

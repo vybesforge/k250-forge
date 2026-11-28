@@ -37,7 +37,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from bleak import BleakClient                    # noqa: E402
-from k250_codec import ADDR, CHR, READ_ALL, runtime_dir  # noqa: E402
+from k250_codec import CHR, READ_ALL, runtime_dir  # noqa: E402
 from k250_ble import K250, find                  # noqa: E402
 
 # Runtime state lives OUTSIDE the checkout: a FIFO in the tree breaks any copy of it
@@ -85,8 +85,18 @@ def _write_state(box):
     page can still tell what the box is doing."""
     try:
         tmp = STATEFILE + ".tmp"
+        # Notifications are partial; preserve current owner's firmware/channel evidence.
+        merged = {}
+        try:
+            with open(STATEFILE) as previous:
+                cached = json.load(previous)
+            if cached.get("pid") == os.getpid():
+                merged.update(cached.get("box") or {})
+        except (OSError, ValueError, TypeError):
+            pass
+        merged.update(box or {})
         with open(tmp, "w") as f:
-            json.dump({"box": box, "running": RUN["pl"] is not None,
+            json.dump({"box": merged, "connected": True, "running": RUN["pl"] is not None,
                        "key": RUN.get("key"), "pid": os.getpid(),
                        "at": time.time()}, f)
         os.replace(tmp, STATEFILE)
@@ -292,8 +302,9 @@ async def probe_box_via_subprocess() -> bool:
         r = subprocess.run([sys.executable, "-c", "exec(" + repr(script) + ")"],
                            capture_output=True, timeout=15, cwd=HERE)
         out = r.stdout.decode(errors="replace").strip()
-        if "BOX" in out:
-            parts = out.split()
+        rows = [line.split() for line in out.splitlines() if line.startswith("BOX ")]
+        if rows:
+            parts = rows[-1]
             addr = parts[1] if len(parts) > 1 else None
             # A present-but-addressless probe is NOT a usable box -- connecting to
             # None crashes BleakClient. Treat it as not-present so the loop re-probes.
@@ -326,10 +337,21 @@ async def hold_link(addr, queue, quit_now):
         k = K250(cl)
         await k.start()
         log("notifications on; link HELD OPEN")
-        await asyncio.sleep(0.4)
-        await k.send(READ_ALL)
-        await asyncio.sleep(0.6)
-        FW["fv"] = (k.last or {}).get("FV")
+        # Every connection starts safe, including recovery. Never replay queued power.
+        await k.send({"PW": "0"})
+        log("PW=0 written (connect safety; verify STATE echo)")
+        FW["fv"] = None
+        deadline = time.monotonic() + 12
+        while not FW["fv"] and time.monotonic() < deadline:
+            await k.send(READ_ALL)
+            until = min(deadline, time.monotonic() + 3)
+            while time.monotonic() < until:
+                FW["fv"] = (k.last or {}).get("FV")
+                if FW["fv"]:
+                    break
+                await asyncio.sleep(0.1)
+        if not FW["fv"]:
+            raise RuntimeError("READ TIMEOUT: no firmware field; not a version rejection")
         if k.last:
             _write_state(k.last)
         log("firmware:", FW["fv"])
@@ -337,6 +359,8 @@ async def hold_link(addr, queue, quit_now):
         if _bc is not None:
             log(f"battery: {_bc}%")
 
+        discard_pending(queue)  # Never replay commands issued before readiness.
+        log("READY: firmware read; new commands accepted")
         last_ping = time.time()
 
         # --- drain-and-coalesce the FIFO --------------------------------------
@@ -419,6 +443,7 @@ async def hold_link(addr, queue, quit_now):
                 await k.send({"PW": "0"})
                 log("PW=0 (stop)")
                 frame = {}                         # discard power frames behind stop
+                controls = []                      # stop must also defeat queued run/w0/stream
 
             # Apply the coalesced raw frame ONCE (PW/MA/AC in a single write).
             if frame:
@@ -472,9 +497,7 @@ async def hold_link(addr, queue, quit_now):
                     log("!! keepalive failed:", type(e).__name__, e)
                     return "lost"
                 last_ping = time.time()
-        if RUN["pl"] is not None:
-            RUN["pl"].stop = True
-            await asyncio.sleep(0.2)
+        await cancel_active_job()
         log("TX {'PW':'0'} (safe down)")
         try:
             await k.send({"PW": "0"})
@@ -487,6 +510,39 @@ async def hold_link(addr, queue, quit_now):
     return "quit"
 
 
+async def cancel_active_job():
+    """No old producer may survive a disconnect or race a new connection."""
+    if RUN["pl"] is not None:
+        RUN["pl"].stop = True
+    task = RUN["task"]
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, timeout=3)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log("cancelled job cleanup:", type(e).__name__, e)
+    RUN.update(task=None, pl=None, key=None)
+
+
+def discard_pending(queue):
+    while not queue.empty():
+        queue.get_nowait()
+
+
+def acquire_controller_lock():
+    """Kernel-owned singleton; stale PID files are not locks."""
+    import fcntl
+    handle = open(os.path.join(RUNTIME, "ctl.lock"), "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise RuntimeError("another K250 controller owns the runtime lock")
+    return handle
+
+
 async def main():
     if not hasattr(os, "mkfifo"):
         log("k250_ctl.py needs a FIFO, which Windows does not have.")
@@ -494,6 +550,11 @@ async def main():
             "python k250_play.py <pattern> --base N --secs N")
         log("  (it reads limits.json itself, so the ceiling still applies).")
         return 1
+    try:
+        controller_lock = acquire_controller_lock()
+    except RuntimeError as e:
+        log("REFUSED:", e)
+        return 2
     if not os.path.exists(FIFO):
         os.mkfifo(FIFO)
     # Open O_RDWR, NOT O_RDONLY. A read-only FIFO with no external writer returns
@@ -509,6 +570,15 @@ async def main():
     quit_now = asyncio.Event()
     queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
+    import signal
+
+    def request_shutdown():
+        # Wake the serving loop; never use SIGTERM's abrupt default exit.
+        quit_now.set()
+        queue.put_nowait("quit")
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, request_shutdown)
 
     def on_fifo():
         try:
@@ -532,6 +602,12 @@ async def main():
         _flag_signal("connect", box_present, rssi)
         backoff = RECONNECT_BACKOFF
         while not quit_now.is_set():
+            # Offline requests are never replayed when the box comes back.
+            pending = []
+            while not queue.empty():
+                pending.append(queue.get_nowait().strip())
+            if any(s in ("quit", "q") for s in pending):
+                break
             # Wait for the box before attempting a connection. The probe runs in a
             # FRESH interpreter because -- verified live -- the controller's own long-
             # lived in-process find() misses an advertising box after a hard drop,
@@ -544,12 +620,9 @@ async def main():
                 # probes, so a box that has genuinely been gone a while stops hammering.
                 box_present, rssi, box_addr = await probe_box_via_subprocess()
                 if not box_present:
-                    try:
-                        import subprocess
-                        subprocess.run(["bluetoothctl", "disconnect", ADDR],
-                                       capture_output=True, timeout=10)
-                    except Exception as e:
-                        log("   (could not clear the stale link:", type(e).__name__, e, ")")
+                    # A scan miss is not permission to disconnect anything.
+                    # In particular ADDR was a placeholder, never the connected box.
+                    log("   discovery miss; no automatic adapter reset/disconnect")
                     log(f"!! box still off the air -- next probe in {backoff:.0f}s ...")
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, RECONNECT_BACKOFF_CAP)
@@ -559,6 +632,7 @@ async def main():
                     _flag_signal("reconnect", True, rssi)
 
             try:
+                discard_pending(queue)
                 reason = await hold_link(box_addr, queue, quit_now)
             except Exception as e:
                 # An unexpected exception in the serve loop must NEVER silently kill the
@@ -567,6 +641,8 @@ async def main():
                 # straight from here (via a fresh k250-stop, the reliable path), and go
                 # back to re-probing.
                 log("!! SERVE-LOOP ERROR:", type(e).__name__, e)
+                await cancel_active_job()
+                discard_pending(queue)
                 try:
                     import subprocess
                     stop_script = ("import asyncio;"
@@ -580,6 +656,14 @@ async def main():
                         type(e2).__name__, e2)
                 box_present = False
                 continue
+            finally:
+                await cancel_active_job()
+                discard_pending(queue)
+                # Do not publish yesterday's state as live after a lost link.
+                try:
+                    os.unlink(STATEFILE)
+                except FileNotFoundError:
+                    pass
             if reason == "quit" or quit_now.is_set():
                 break
             # LINK LOST. The box may be energised; do NOT auto-resume an interrupted run --
@@ -587,13 +671,20 @@ async def main():
             log("!! LINK LOST -- dropped the box handle; re-probing (not auto-resuming)")
             box_present = False
     finally:
+        loop.remove_reader(fd)
+        os.close(fd)
         try:
-            os.unlink(PIDFILE)
+            if open(PIDFILE).read().strip() == str(os.getpid()):
+                os.unlink(PIDFILE)
         except OSError:
             pass
-    log("link closed")
+        controller_lock.close()
+    log("controller exited; see current zero echo for output confirmation")
     return 0
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()  # Reject unsupported argv BEFORE touching BLE/FIFO/PID.
     sys.exit(asyncio.run(main()))
