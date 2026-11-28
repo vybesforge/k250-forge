@@ -11,6 +11,35 @@ happened is part of the record.
 
 ---
 
+## v4.1.1 — far smaller run logs
+
+The box echoes `PW` on every keepalive, so a five-minute run wrote ~2,700
+nearly-identical `STATE:` lines: a 50 KB log that was almost entirely repetition.
+Measured: **~12,600 tokens** of log to convey a few dozen useful lines — the
+biggest cost in driving this box from a small local model, paid *per block*.
+
+`STATE:` output is now de-duplicated in **two lanes**, because the echoes
+interleave (`{"PW": 45}`, `{"MA": 60}`, `{"PW": 45}`, `{"MA": 61}`, …). One
+"did the line change?" test sees each message as a change from the other and
+collapses nothing; separating **power** from **everything else** is what works.
+Power gets its own lane and prints the instant it moves — including the `PW: 0`
+that confirms a stop. A change is never suppressed; only repetition is, reported
+as `(previous pw repeated xN)` rather than silently dropped. `flush_repeats()`
+reports the counts at shutdown; `K250_STATE_RAW=1` restores the raw stream.
+
+Measured on real captured notification streams, honestly by case:
+
+| pattern | log, before | log, after |
+|---|---|---|
+| flat (no character sweep) | ~2,700 lines / **~12,600 tok** | ~12 lines / **~200 tok** |
+| sweeping (`swell`, per 250 s) | ~188 lines | ~99 lines / **~483 tok** |
+
+A block's log therefore costs roughly **200–1,200 tokens instead of ~12,600** —
+90–99% smaller depending on whether the wave is moving the character axis. The
+flat case is the best case, not the rule.
+
+---
+
 ## v4.1.0 — mid-scene control: zero without ending the session
 
 **The problem.** The driver had exactly one way to drop power: **stop**, which killed

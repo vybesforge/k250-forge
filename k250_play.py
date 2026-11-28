@@ -2174,6 +2174,7 @@ async def main():
             await asyncio.sleep(0.8)
             await k.send(READ_ALL)
             await asyncio.sleep(1.0)
+            k.flush_repeats()
             log("PW=0 (ended)")
             log("last:", json.dumps(k.last, ensure_ascii=False))
     return 0

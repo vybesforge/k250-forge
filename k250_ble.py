@@ -61,6 +61,12 @@ class K250:
         self.cl = client
         self.buf = ""
         self.last = None
+        # Last key seen per lane, and how many identical ones were collapsed.
+        # TWO lanes, not one: the box alternates a `PW` echo with an `MA` echo, so a
+        # single "did the whole line change?" test sees every message as a change and
+        # collapses nothing. Power and everything-else are de-duplicated separately.
+        self._last = {}
+        self._repeat = {}
 
     async def start(self):
         await self.cl.start_notify(CHR, self._on_notify)
@@ -71,7 +77,54 @@ class K250:
         if obj is None:
             return
         self.last = obj
+        self._emit(obj)
+
+    def _emit(self, obj):
+        """Print the box's state — but not the SAME state two thousand times.
+
+        The box echoes `PW` on every keepalive, so a five-minute run wrote ~2,700
+        nearly-identical `STATE:` lines: a 50 KB log that is 99% repetition. Every
+        reader pays for all of it, and for a local model it is ~12k tokens of
+        context spent to learn a few dozen lines — the single biggest cost in
+        driving this box from a small model.
+
+        De-duplication runs in TWO lanes because the echoes INTERLEAVE
+        (`{"PW": 45}`, `{"MA": 60}`, `{"PW": 45}`, `{"MA": 61}`, ...). One lane
+        would see each message as a change from the other and collapse nothing.
+        Power is the safety-critical field, so it gets its own lane and prints the
+        moment it moves — including the `PW: 0` that confirms a stop. Character
+        (`MA`) and the rest share the second lane.
+
+        `K250_STATE_RAW=1` restores one line per notification.
+        """
+        if os.environ.get("K250_STATE_RAW") == "1":
+            print("STATE:", json.dumps(obj, ensure_ascii=False), flush=True)
+            return
+        if not isinstance(obj, dict):
+            print("STATE:", json.dumps(obj, ensure_ascii=False), flush=True)
+            return
+        if "PW" in obj:                       # power lane: keyed on the value alone
+            lane = "pw"
+            key = json.dumps(obj["PW"], sort_keys=True)
+        else:                                 # everything else, as one lane
+            lane = "state"
+            key = json.dumps(obj, ensure_ascii=False, sort_keys=True)
+        if self._last.get(lane) == key:
+            self._repeat[lane] = self._repeat.get(lane, 0) + 1
+            return
+        if self._repeat.get(lane):
+            print(f"STATE: (previous {lane} repeated x{self._repeat[lane]})", flush=True)
+            self._repeat[lane] = 0
+        self._last[lane] = key
         print("STATE:", json.dumps(obj, ensure_ascii=False), flush=True)
+
+    def flush_repeats(self):
+        """Report any collapsed runs before exit, so the counts are honest."""
+        for lane in ("pw", "state"):
+            if self._repeat.get(lane):
+                print(f"STATE: (previous {lane} repeated x{self._repeat[lane]})",
+                      flush=True)
+                self._repeat[lane] = 0
 
     async def send(self, obj: dict):
         payload = json.dumps(obj, separators=(",", ":")).encode()
