@@ -34,7 +34,8 @@ Measured on real captured notification streams, honestly by case:
 | flat (no character sweep) | ~2,700 lines / **~12,600 tok** | ~12 lines / **~200 tok** |
 | sweeping (`swell`, per 250 s) | ~188 lines | ~99 lines / **~483 tok** |
 
-A block's log therefore costs roughly **200–1,200 tokens instead of ~12,600** —
+Measured over a full 10-minute sweeping block: **432 lines / ~2,288 tokens**. A
+block's log therefore costs roughly **200–2,300 tokens instead of ~12,600** —
 90–99% smaller depending on whether the wave is moving the character axis. The
 flat case is the best case, not the rule.
 
