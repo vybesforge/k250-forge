@@ -1,7 +1,7 @@
 ---
 name: k250-operator
-description: "Use when driving the Kink K250-4S e-stim box from an agent. The two hard rules, the limits contract, and the protocol traps."
-version: 1.0.0
+description: "Use when driving the Kink K250-4S e-stim box from an agent. The two hard rules, the limits contract, the protocol traps, and heart-rate monitoring and games."
+version: 1.1.0
 ---
 
 # K250-4S — driving the box from an agent
@@ -58,6 +58,21 @@ used while building this repo, and it is deliberately short. The repo itself —
 or if the box drops off BLE and low charge is the plausible cause. Above that it is noise — the pack
 idles in the 20–30 % band on a bench charger, and it has gone flat mid-scene before, so the threshold
 is the only figure worth acting on.
+
+## Heart-rate play — monitoring and games
+
+`hr_drive.py` reads a standard BLE heart-rate strap (service `0x180D`) and either DRIVES the box
+(raw `PW` frames into the held-link controller's FIFO) or, with `--trace FILE --feed-only`, streams
+`{"hr":N}` samples for an engine pattern to ride — one process holds the watch link, one drives the
+box, never both. `hr_modes.py <mode>` runs **seven HR game modes** off that same trace: `mirror`,
+`punish`, `earned`, `gate`, `cooldown`, `mixed`, `reverse` (`tour` plays them back to back). The
+engine also ships the HR-reactive patterns `hr_follow` and `mirror`.
+
+- The strap's BLE address is **per-wearer — never hardcoded**: set `GARMIN_HR_ADDR` or
+  `~/.config/k250/hr-watch.addr`; the driver REFUSES to guess a MAC that could be someone else's body.
+- The limits file still binds: PW is clamped to `power.max_percent`, MA to 1..99. A stale trace
+  (>5 s) holds **low** and never escalates on silence, and every mode rests at `PW=1` on exit.
+- Needs the held-link controller running (`k250_ctl.py`).
 
 ## Protocol traps that look like bugs
 

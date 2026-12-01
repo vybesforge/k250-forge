@@ -11,6 +11,19 @@ happened is part of the record.
 
 ---
 
+## v4.1.2 — the operator skill covers heart-rate play
+
+The engine has shipped heart-rate play since v3.9.0 — `hr_drive.py` monitors a BLE
+heart-rate strap and `hr_modes.py` runs seven HR game modes — but the portable operator
+skill (`agent-skill/`) never mentioned any of it, so an agent that loaded only the skill
+would not know the box could be driven from a pulse. Docs-only.
+
+- The skill's `description` now names **heart-rate monitoring and games**, and a short
+  "Heart-rate play" section documents `hr_drive.py` (monitor / trace feeder / live driver)
+  and `hr_modes.py` (the seven modes), the per-wearer strap address that is never
+  hardcoded, and the rails: the limits file still binds, a stale trace holds **low**, and
+  every mode rests at 1% with the link held.
+
 ## v4.1.1 — far smaller run logs
 
 The box echoes `PW` on every keepalive, so a five-minute run wrote ~2,700
