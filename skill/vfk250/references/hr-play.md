@@ -74,11 +74,9 @@ wrong. The cause is structural, so retrying harder never fixes it:
 - **No HRV from this watch — quote HR only.** The fenix 6X sends HR but no RR intervals (`rr=0`),
   so RMSSD/pNN50 are null. Do not build a mode or a claim on HRV from this strap; only some
   straps broadcast RR at all. (Not re-verified — check `rr_ms` in the JSONL if it matters.)
-- **Power-cycle the adapter ×3 BEFORE every block or HR attempt** — three times, not once, and not
-  only once it is already broken: `for i in 1 2 3; do bluetoothctl power off; sleep 2; bluetoothctl
-  power on; sleep 2; done`. `InProgress` on the next scan while BlueZ still says `Discovering: no`
-  follows *any* connect/disconnect, and it is what makes `hr_link` fail to link at all while the
-  strap is plainly visible in discovery. It drops the BOX link, so redo the block afterwards.
+- **The adapter must be power-cycled ×3 before every block.** The wedge, its signature and why one
+  pass does not stick are in `references/protocol.md`. Skip it and `hr_link` will not link, however
+  visible the strap looks.
 
 ### When the strap won't connect — in THIS order
 

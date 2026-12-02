@@ -75,19 +75,11 @@ python3 scripts/run_block.py --cap CAP --level LVL --secs SECS --pattern tide
 - Read the log once: expect `PLAY <pattern> base=...%`, `PW` echoes while it runs, and at the end fresh `STATE: {"PW": 0}` lines with `all zeroed (ended)`. Only that fresh zero supports a "stopped/zero" claim.
 - **The log is compact.** Repeated identical `STATE:` lines collapse to one line plus `(previous repeated xN)`, so a five-minute run is ~200 tokens, not ~12,000. **Read it whole — do not `grep` around it.** A `PW: 0` always appears on a change, which is exactly what confirms a stop. `K250_STATE_RAW=1` restores one line per notification if you ever need the raw stream.
 - **Eight patterns are launchable** (the ones with a tuned envelope): `arc`, `compress`, `signature`, `speed_sweep`, `sweep_drop`, `swell`, `tease`, `tide`. The engine ships **65**; the full list is in `references/patterns.md`. To ask at runtime, cheapest first: `scripts/k250_control.py pattern --list`, or read `k250_codec.PATTERN_NAMES` (stdlib-only — the launcher pre-validates against it, so an unknown name is REFUSED before launch).
-- **Heart-rate play — FOUR steps, IN THIS ORDER: `run_block` → `hr_link` → `hr_drive
-  --feed-only` → `hr_modes`. Read `references/hr-play.md` FIRST** — it is the whole
-  procedure (modes, bands, the `effective:` line). The four pitfalls that cost real
-  sessions:
-  - steps 2 and 3 MUST be background jobs — never a foreground timeout (the feed exits, the
-    trace goes stale, the mode aborts `no fresh HR to calibrate`);
-  - **never write your own scan/connect script** — use `hr_link.py` / `hr_drive.py`; a
-    hand-rolled connect loses the BlueZ race. Link won't come up → `hr_link.py --check` FIRST,
-    then act on what it says;
-  - **a held link OUTLIVES the session that started it** and then OWNS the adapter, so every
-    later connect fails `InProgress` with nothing to point at. `--check` names it, `--release`
-    clears it;
-  - **never power-cycle the radio during a scene** — it drops the box link and kills the run.
+- **Heart-rate play — FOUR steps, IN THIS ORDER: `run_block` → `hr_link` → `hr_drive --feed-only` →
+  `hr_modes`. Read `references/hr-play.md`.** Non-negotiables, each paid for live: **never write your
+  own scan/connect** (use `hr_link`/`hr_drive`); a held link OUTLIVES its session and OWNS the
+  adapter (`--check` names it, `--release` clears it); never power-cycle the radio mid-scene; and
+  steps 2-3 must be BACKGROUND jobs or the trace goes stale and the mode aborts.
 - Optional envelope: `--base B --peak P` override the flat `--level` (both ≤ cap; the JSON record echoes level, base and peak).
 - Bounds enforced in launcher AND driver: `0 < level <= cap <= 100`, `1 <= secs <= 3600`.
 
