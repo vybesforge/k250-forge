@@ -79,7 +79,8 @@ python3 scripts/run_block.py --cap CAP --level LVL --secs SECS --pattern tide
   `hr_modes`. Read `references/hr-play.md`.** Non-negotiables, each paid for live: **never write your
   own scan/connect** (use `hr_link`/`hr_drive`); a held link OUTLIVES its session and OWNS the
   adapter (`--check` names it, `--release` clears it); never power-cycle the radio mid-scene; and
-  steps 2-3 must be BACKGROUND jobs or the trace goes stale and the mode aborts.
+  steps 2-3 must be BACKGROUND jobs or the trace goes stale and the mode aborts. Bands, and the
+  internals for diagnosing a run: `references/hr-tuning.md`.
 - Optional envelope: `--base B --peak P` override the flat `--level` (both ≤ cap; the JSON record echoes level, base and peak).
 - Bounds enforced in launcher AND driver: `0 < level <= cap <= 100`, `1 <= secs <= 3600`.
 
