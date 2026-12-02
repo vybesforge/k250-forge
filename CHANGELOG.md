@@ -1,5 +1,59 @@
 # Changelog
 
+## 3.1.0 — a cap you can move, a hold that was a trap, and a silence that lied
+
+On-the-box session against fw 2.00.09 with a live HR game running. Two things asked for by the
+wearer, and a run of bugs that only surfaced because the thing was actually driven.
+
+**The scene cap is now LIVE.** `--cap` is the wearer's CEILING — it binds, and it is the block's
+hardcap — while a small state file (`~/.cache/k250/hr-session.json`) carries the *scene* cap,
+re-read every tick and clamped to that ceiling. Changing the ceiling mid-scene used to mean a full
+restart (~110 s: adapter cycle, block connect, strap link, feed attach); changing the scene cap
+now lands in one tick. The file can only move UNDER the wearer's word: missing, unreadable or
+nonsense falls back to the ceiling. Confirmed live — 40 → 70 → 90 with the box following each
+step, and a file saying 150 with the box never passing 90.
+
+**A game that ends normally HOLDS.** Zero the power, keep the block, the strap and the feed: the
+next scene is one `hr_modes` call instead of a full reconnect. Measured live, ~7 s to driving
+against ~110 s cold. A game that FAILS still tears everything down; half a session is worse than
+none.
+
+**`zero` latches a pause, and a paused driver swallows every level write.** The trap this release
+is built around. A warm hold implemented as `zero` silenced the box and then ignored the next
+scene completely: the driver logged `LEVEL -> 62.2%`, the mode logged healthy PW/MA, and the box
+sat at 0 for a whole scene — the wearer felt nothing at 63-78 %. A plain level cannot clear a
+pause; only `resume` can. The hold now uses `level 0`, which silences WITHOUT latching, and the
+two are documented as different tools: `level 0` is undone by the next level, `zero` waits for
+`resume`. The latch stays the feature — it is the deliberate dip inside a scene, and a paused
+driver cannot be re-energised by a stray pattern tick.
+
+**A dead HR feed is announced, not silent.** The stale branch `continue`d before the periodic
+print, so when the watch stopped broadcasting the mode held the floor and logged nothing. Live,
+that read as "power seems very low" with no explanation anywhere.
+
+**`link_status` no longer calls a held adapter IDLE.** `hr_holders` was computed AFTER the verdict,
+so with a live holder and no driver the headline stayed "IDLE: … a single k250-status probe is now
+appropriate" — and stage 1 of the wrapper trusts that verdict, so the next session would
+power-cycle the adapter out from under a live link. A holder with no driver is BUSY. Not a safety
+bug (the strap link does not touch the box's output), an ownership one.
+
+**`hr_link` refused against its own `--check` probe.** `stray_holders()` counted any `hr_link.py`
+process as a holder, including the read-only probe the docs call "safe to run at any time" — so
+anything polling `--check` while `hr_link` started made it refuse: *"another hr_link (pids [..])
+already holds the adapter."* It skips `--check` and `--release` now.
+
+**Tests that touched the hardware.** A wrapper test stubbed the `stage_*` names but not
+`teardown`, so it ran `k250_stop.py` against the real box — and wrote `cap: 10` into the real state
+file. The harness is hermetic now (its own temp session file) and booby-trapped: a test that
+reaches the real shell fails loudly instead of poking hardware. Separately `test_hr_link` stubbed
+the block check but not `stray_holders`/`holder`, both of which read real state, so the suite
+failed whenever the box was in use.
+
+**Known unknown.** The mode's own `resume` did not take in one live run (no `RESUMED` in the
+driver's log; the scene drove 63-78 % into a box that stayed at 0). The path is covered by
+`test_hr_modes`, so the miss is environmental and unexplained. The `level 0` hold makes it moot —
+recorded so nobody trusts `resume` blindly.
+
 ## 3.0.9 — the wedge, the pattern slot, and a guard that never ran
 
 On-the-box session against fw 2.00.09, felt end to end. The real lesson was a step the skill had
