@@ -17,7 +17,17 @@ import subprocess
 import sys
 import time
 
-DRIVERS = {"k250_ctl.py", "k250_play.py", "k250_play2.py", "k250_stim_play.py", "hr_drive.py"}
+# Processes that can OWN THE BOX's BLE link. hr_drive is deliberately NOT here:
+# even its driver mode only posts control messages, and it holds the STRAP link
+# (a different device) — counting it made a running HR feed look like BUSY and
+# blocked the block launch the feed exists to serve.
+DRIVERS = {"k250_play2.py"}
+
+# HR scripts that hold the ADAPTER rather than the box: hr_link holds discovery, hr_drive
+# holds the strap. Neither is a box driver, but on one controller either one blocks the next
+# scan/connect — so an IDLE verdict that ignores them is a lie (a stray hr_drive left over
+# from a dead session held the strap through a whole debugging session).
+HR_SCRIPTS = {"hr_link.py", "hr_drive.py"}
 
 IS_WIN = os.name == "nt"
 
@@ -52,7 +62,7 @@ _PS_UTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
 _PS_PROCS = (
     "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
     "Where-Object { $_.Name -match 'python' -and "
-    "$_.CommandLine -match 'k250_ctl\\.py|k250_play\\.py|k250_play2\\.py|k250_stim_play\\.py|hr_drive\\.py' } | "
+    r"$_.CommandLine -match 'k250_play2\.py' } | "
     "ForEach-Object { '{0}~{1}' -f $_.ProcessId, $_.CommandLine }"
 )
 # A Bluetooth peripheral's device node exists only while it is CONNECTED, so
@@ -185,14 +195,63 @@ def connected_devices():
         return None
 
 
+def _hr_holders(proc=Path('/proc')):
+    """Live HR scripts holding the ADAPTER (hr_link discovery / hr_drive strap). POSIX only.
+
+    Not box drivers — they hold the strap, not the box — but on a single controller either
+    one blocks the next scan/connect, so IDLE must not be claimed while one is alive.
+    """
+    found = []
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return found
+    for p in entries:
+        if not p.name.isdigit():
+            continue
+        try:
+            args = (p / 'cmdline').read_bytes().decode().rstrip('\0').split('\0')
+        except OSError:
+            continue
+        if not args or 'python' not in Path(args[0]).name.lower():
+            continue
+        script = next((Path(a).name for a in args[1:] if Path(a).name in HR_SCRIPTS), None)
+        if script:
+            found.append({'pid': int(p.name), 'script': script})
+    return found
+
+
+def _hr_link_holder(runtime, now):
+    """A live hr_link holding the adapter's discovery, as {'pid','age_seconds'} or None.
+
+    hr_link holds discovery ON forever BY DESIGN. One that outlived the session which started
+    it therefore owns the adapter: every later connect fails `InProgress` or `device not
+    found`, and neither error says why. That is worth naming out loud.
+    """
+    pidfile = runtime / 'hr_link.pid'
+    try:
+        pid = int(pidfile.read_text().split()[0])
+        age = now - pidfile.stat().st_mtime
+    except (OSError, ValueError, IndexError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None                      # gone; the pidfile is just stale
+    return {'pid': pid, 'age_seconds': round(age, 1)}
+
+
 def snapshot(runtime=None, proc=Path('/proc'), connected=None, now=None):
     runtime = runtime or Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'k250'
     now = time.time() if now is None else now
     drivers, procs_ok = _collect(proc)
-    controllers = [p for p in drivers if p['script'] == 'k250_ctl.py']
+    # Every process that can own the box link IS a controller.
+    controllers = list(drivers)
     result = {'drivers': drivers, 'controller_count': len(controllers),
               'platform': sys.platform, 'process_listing_ok': procs_ok,
-              'power': 'UNKNOWN: read-all does not report PW; a link is not proof of output'}
+              'power': 'NOT READ HERE (this never touches BLE). PW is absent from a read-all, '
+                       'but a driver can read it: an empty PW payload returns the selected '
+                       "channel's live level. A link alone is still not proof of output."}
     try:
         pid = int((runtime / 'ctl.pid').read_text().strip())
     except (OSError, ValueError):
@@ -233,7 +292,19 @@ def snapshot(runtime=None, proc=Path('/proc'), connected=None, now=None):
                   'idle adapter.')
     else:
         action = 'IDLE: no known driver or named connected box. A single k250-status probe is now appropriate.'
+    result['hr_holders'] = [] if IS_WIN else _hr_holders()
+    result['hr_link_holder'] = _hr_link_holder(runtime, now)
     result['assessment'] = action
+    if result['hr_holders']:
+        who = ', '.join(f"{h['script']} pid {h['pid']}" for h in result['hr_holders'])
+        result['assessment'] += (f" NOTE: an HR process holds the ADAPTER ({who}). It holds the "
+                                 "strap, not the box, but it blocks the next scan/connect — "
+                                 "release or kill it before launching.")
+    if result['hr_link_holder']:
+        h = result['hr_link_holder']
+        result['assessment'] += (f" NOTE: hr_link pid {h['pid']} has held discovery for "
+                                 f"{h['age_seconds'] / 60:.1f} min — it owns the adapter, because a "
+                                 "strap link outlived its session. Release it: hr_link.py --release")
     return result
 
 

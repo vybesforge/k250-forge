@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Thin alias — all the logic and the docs live in ./k250.
+# Zero is NOT stop: see ./k250 --help.
+exec "$(cd "$(dirname "$0")" && pwd -P)/k250" zero "$@"

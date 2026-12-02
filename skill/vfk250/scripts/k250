@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# --- help ---
+# k250 — the live control channel, one entry point.
+#
+# Every mid-scene change is a MESSAGE to the running driver (it owns the box's only
+# BLE link, so there is no second client to open). This is the front door:
+#
+#     k250 zero                power to 0 on every live channel, LINK HELD, session alive
+#     k250 resume              back to the pattern's own level
+#     k250 level 34            ch1 to 34%           (level 45 --channel 2 for ch2)
+#     k250 speed 80            lock CHARACTER at box MA 80 (0 slow .. 100 fast)
+#     k250 speed --auto        release it back to the wave
+#     k250 pattern tease       swap the DRIVER's wave mid-run
+#     k250 pattern --list      the launchable waves
+#     k250 kill                zero AND end the run
+#     k250 status              read the last ack; no BLE, no box
+#
+# `k250-zero`, `k250-resume`, `k250-level`, `k250-speed` and `k250-pattern` are thin
+# aliases for the same verbs, for fingers that already know them.
+#
+# ZERO IS NOT STOP. `zero` holds him at nothing and keeps the scene; `kill` (or
+# `k250-stop`, which also connects to a box with no driver) ends it.
+#
+# Exit 0 = the running driver did it. Exit 2 = NO DRIVER ANSWERED: nothing was sent to
+# the box and power is UNCHANGED — that is not a zero, and must never be reported as
+# one. If you need power at zero and no driver is running, that is `k250-stop`.
+# --- end help ---
+set -u
+
+# Resolve our own location through symlinks (there is no `readlink -f` on macOS).
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  _t="$(readlink "$SELF")"
+  case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
+done
+HERE="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)"
+DIR="${K250_DIR:-$HERE}"
+PY="${K250_PY:-${VK250_PY:-$HOME/.vfk250/bin/python}}"
+
+CMD="${1:-}"
+case "$CMD" in
+  zero|resume|level|speed|pattern|kill|status) shift ;;
+  ""|-h|--help)
+    sed -n '/^# --- help ---$/,/^# --- end help ---$/p' "$SELF" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+  *)
+    echo "k250: '$CMD' is not a command. Use: zero, resume, level, speed, pattern, kill, status" >&2
+    exit 2 ;;
+esac
+
+if [ ! -f "$DIR/k250_control.py" ]; then
+  echo "k250: CANNOT RUN — k250_control.py not found in $DIR" >&2
+  echo "  nothing was sent to the box; power is UNCHANGED." >&2
+  exit 1
+fi
+if [ ! -x "$PY" ]; then
+  if command -v python3 >/dev/null && python3 -c "import bleak" 2>/dev/null; then
+    PY="$(command -v python3)"
+  else
+    echo "k250: no venv with bleak — set VK250_PY (see the skill's Setup)" >&2
+    exit 1
+  fi
+fi
+
+exec "$PY" "$DIR/k250_control.py" "$CMD" "$@"

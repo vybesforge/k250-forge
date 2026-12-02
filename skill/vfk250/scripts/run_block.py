@@ -31,6 +31,33 @@ sys.path.insert(0, str(SCRIPTS))
 from link_status import snapshot
 
 
+def _pick_python() -> str:
+    """The interpreter the DRIVER runs under — it must be able to `import bleak`.
+
+    Order: an explicit VK250_PY, else the venv the skill's Setup section creates
+    (`~/.vfk250` — `bin/python` on POSIX, `Scripts/python.exe` on Windows), else the
+    interpreter running this launcher. So following Setup needs no env var on any
+    platform; only a genuinely bleak-less box has to be told which python to use.
+    """
+    env = os.environ.get('VK250_PY')
+    if env:
+        return env
+    base = Path.home() / '.vfk250'
+    for cand in (base / 'bin' / 'python', base / 'Scripts' / 'python.exe'):
+        if cand.exists():
+            return str(cand)
+    return sys.executable
+
+
+def _has_bleak(py: str) -> bool:
+    """Cheap: turns 'the driver needs bleak' from a driver traceback into a message."""
+    try:
+        return subprocess.run([py, '-c', 'import bleak'], capture_output=True,
+                              timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--cap', required=True, type=float,
@@ -46,7 +73,6 @@ def main(argv=None):
     p.add_argument('--cap2', type=float, default=None, help='channel-2 ceiling (dual mode)')
     p.add_argument('--level2', type=float, default=None)
     p.add_argument('--pattern2', default=None)
-    p.add_argument('--frequency', type=float, default=2000.0)
     p.add_argument('--slew', type=float, default=0.0)
     a = p.parse_args(argv)
 
@@ -72,10 +98,9 @@ def main(argv=None):
             errs.append('dual mode needs --level2, --pattern2 and --cap2 together')
         elif not (0 <= a.level2 <= a.cap2 <= 100):
             errs.append('require 0 <= level2 <= cap2 <= 100')
-    # Fail fast on a pattern the driver will refuse. `--pattern` used to be left to
-    # "the driver validates", but the launcher detached the child, printed LAUNCHED and
-    # exited 0 for a run that never happened -- a failed attempt reported as a success,
-    # which the V2 contract forbids. Same table the driver uses.
+    # Fail fast on a pattern the driver will refuse: this launcher detaches the child and
+    # prints LAUNCHED, so a bad name would otherwise exit 0 for a run that never happened --
+    # a failed attempt reported as a success, which the V2 contract forbids.
     # The name table lives in k250_codec (stdlib-only), so this pre-check works
     # even where the launcher's python has no bleak — k250_play asserts its live
     # PATTERNS table matches the codec set at driver import (drift fails there).
@@ -93,11 +118,20 @@ def main(argv=None):
               flush=True)
         return 3
 
-    py = os.environ.get('VK250_PY', sys.executable)
+    py = _pick_python()
+    if not _has_bleak(py):
+        print("REFUSED: the driver needs a python with `bleak` installed, and "
+              f"{py!r} has none — nothing was launched. Once per machine:\n"
+              "  Linux/macOS:  python3 -m venv ~/.vfk250 && ~/.vfk250/bin/pip install bleak\n"
+              "  Windows:      py -m venv %USERPROFILE%\\.vfk250 && "
+              "%USERPROFILE%\\.vfk250\\Scripts\\pip.exe install bleak\n"
+              "Then re-run — that venv is found automatically — or set VK250_PY.",
+              flush=True)
+        return 2
     cmd = [py, str(SCRIPTS / 'k250_play2.py'),
            a.pattern, '--base', str(ch1_base), '--peak', str(ch1_peak),
            '--secs', str(a.secs), '--hardcap', str(a.cap),
-           '--frequency', str(a.frequency), '--slew', str(a.slew)]
+           '--slew', str(a.slew)]
     if dual:
         cmd += ['--pattern2', a.pattern2,
                 '--base2', str(a.level2), '--peak2', str(a.level2),

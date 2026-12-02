@@ -5,20 +5,25 @@ Designed to be safe to run at any time, including while a pattern is playing:
 first kills any running pattern process (so it can't re-send power), then
 connects and writes PW=0 to every channel the box reports as plugged in.
 
-Usage: python k250_stop.py
-Exit 0 on success, 1 if the box couldn't be reached (caller must treat that as
-UNSAFE — the box may still be energised).
+The stop is CONFIRMED only when the BOX REPORTS zero. That is a read, not a write echo:
+`PW` is absent from a read-all, but an empty `PW` payload returns the selected channel's
+live level, so each channel is asked before anything is written to it — and asked again
+after. Exit 0 = confirmed zero; exit 1 =
+NOT confirmed (box unreachable, or it never reported zero) — the caller must
+treat that as UNSAFE, because the box may still be energised.
 """
 import asyncio
 import os
 import signal
 import subprocess
 import sys
-import time
-
-from bleak import BleakClient
 
 from k250_ble import K250, find
+
+try:                                        # normal install: bleak is present
+    from bleak import BleakClient
+except ImportError:                         # bleak-less python: main() fails SAFE
+    BleakClient = None                      # type: ignore[assignment]
 
 MINE = os.getpid()
 
@@ -85,7 +90,8 @@ def kill_players():
     """Kill any running k250_play / k250_show so nothing re-sends power after we zero it.
 
     On Windows, os.kill(pid, SIGTERM) is TerminateProcess — abrupt, which is what a stop
-    wants, and the PW=0 writes below follow it.
+    wants, and it runs NO exit handler at all: the explicit PW=0 writes below are the ones
+    that matter, not anything the process would have done on its way out.
     """
     pids, why = player_pids()
     if why:
@@ -101,6 +107,21 @@ def kill_players():
 
 
 async def main():
+    # The driver needs `bleak`; fail HERE, before anything touches the radio, so a
+    # bleak-less python gets a clear SAFE verdict (exit 1 = UNCONFIRMED) instead of
+    # an import traceback from deep inside find(). `BleakClient` is a module global
+    # so tests can inject a fake; a real one is imported at the top when present.
+    global BleakClient
+    if BleakClient is None:
+        try:
+            from bleak import BleakClient
+        except ImportError:
+            print("STOP FAILED: this python has no `bleak`, so the box cannot be "
+                  "reached — treat it as UNSAFE. Run the stop with a python that has "
+                  "bleak (the skill's venv, e.g. ~/.vfk250/bin/python, or set VK250_PY).",
+                  flush=True)
+            return 1
+
     kill_players()
     await asyncio.sleep(1.5)          # let the pattern's own zero-on-exit run
 
@@ -129,14 +150,44 @@ async def main():
         if isinstance(ca, list):
             chans = [i for i, s in enumerate(ca)
                      if str(s).strip().lower() != "unplugged"] or list(range(4))
+
+        # Confirm each channel, one at a time, by ASKING the box what it is at.
+        #
+        # PW carries no channel id, so the AC select is what makes the answer attributable
+        # to that channel; confirming only the last one would leave a two-channel stop
+        # unproven on the other. And the answer must be the box's OWN state: an echo of our
+        # write says the write landed, not that anything is at zero. So: ask first (it may
+        # already be at zero and need no write at all), and if it is not zero, write zero
+        # and ask AGAIN. Re-sending PW=0 can never raise power, so retrying is safe; no
+        # answer at all is UNCONFIRMED.
+        unconfirmed = []
+        how = {}
         for ch in chans:
-            await k.send({"AC": str(ch)})
-            await asyncio.sleep(0.05)
-            await k.send({"PW": "0"})
-            await asyncio.sleep(0.05)
-        await k.send({"PW": "0"})
-        await asyncio.sleep(0.5)
-        print(f"STOPPED: PW=0 written to channels {[c + 1 for c in chans]}", flush=True)
+            confirmed_by = None
+            for _ in range(3):
+                await k.send({"AC": str(ch)})
+                await asyncio.sleep(0.05)
+                if await k.read_pw() == 0.0:
+                    confirmed_by = "read"
+                    break
+                await k.send({"PW": "0"})
+                await asyncio.sleep(0.05)
+                if await k.read_pw() == 0.0:
+                    confirmed_by = "zeroed, then read"
+                    break
+            if confirmed_by is None:
+                unconfirmed.append(ch + 1)
+            else:
+                how[ch + 1] = confirmed_by
+        if unconfirmed:
+            print(f"STOP UNCONFIRMED on channel(s) {unconfirmed} — IT MAY STILL BE ENERGISED!\n"
+                  f"  Get to it physically and hold any knob for 2 seconds to power it off.",
+                  flush=True)
+            return 1
+        detail = "; ".join(f"[{c}] {m}" for c, m in how.items())
+        print(f"STOPPED: PW=0 confirmed by the box on channels {[c + 1 for c in chans]}"
+              f"  ({detail})", flush=True)
+        return 0
     return 0
 
 

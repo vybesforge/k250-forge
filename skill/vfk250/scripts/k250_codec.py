@@ -21,8 +21,8 @@ def runtime_dir() -> str:
 
 
 ADDR = "AA:BB:CC:11:22:33"          # placeholder: a random static LE address that
-                                        # changes on power-cycle. Do not record or hardcode
-                                        # it — `find()` matches on name or service UUID.
+                                    # changes on power-cycle. Do not record or hardcode
+                                    # it — `find()` matches on name or service UUID.
 NAME = "Kx250-4S"                   # advertised name
 SVC = "086e0000-7935-0d3a-ca91-bfb0c8c34043"
 CHR = "086e0001-7935-0d3a-ca91-bfb0c8c34043"
@@ -82,15 +82,10 @@ def rle_decode(data: bytes) -> bytes:
 
 
 def frame(cmd: int, seq: int, payload: bytes = b"") -> bytes:
+    """One outbound frame. The box echoes `seq` back at u16LE offset 3 of the reply."""
     body = (cmd.to_bytes(2, "little") + seq.to_bytes(2, "little")
             + len(payload).to_bytes(2, "little") + payload)
     return rle_encode(body, framed=True)
-
-
-def ack_seq(notif: bytes) -> int:
-    """Device echoes the sequence number at u16LE offset 3 of the decoded frame."""
-    d = rle_decode(notif)
-    return int.from_bytes(d[3:5], "little") if len(d) >= 5 else -1
 
 
 if __name__ == "__main__":
@@ -110,16 +105,16 @@ if __name__ == "__main__":
 # k250_play.py asserts its live PATTERNS table == this set at import time,
 # so drift between the two fails loudly on the driver, never mid-scene.
 PATTERN_NAMES = frozenset({
-"arc","ascend","bounce","buzzline","climb","compress","cooldown",
-    "crawl","creep","crescendo","dice","dread","drift","dual","edge",
-    "edging_continuous","edging_pulse","edging_wave","engulf","fangs",
-    "flat","flick","friction","groove","heartbeat","heavy",
-    "high_sweep","hr_follow","jelly","knead","lie","lift",
-    "light_pulse","light_stutter","map","metronome","milker","mirror",
-    "pain_edge","pain_shocks","pain_slow_ramp","pain_stutter",
-    "power_sweep","power_sweep_rich","pulse","rain","ration","ripple",
-    "signature","sound","speed_step","speed_sweep","stutter",
-    "sweep_drop","sweep_hold_zero","swell","switchback","tease",
-    "teasing_continuous","teasing_pulse","teasing_stutter","thrust",
-    "tickles","tide","trap","verge",
+    "arc", "ascend", "bounce", "buzzline", "climb", "compress", "cooldown",
+    "crawl", "creep", "crescendo", "dice", "dread", "drift", "dual", "edge",
+    "edging_continuous", "edging_pulse", "edging_wave", "engulf", "fangs",
+    "flat", "flick", "friction", "groove", "heartbeat", "heavy",
+    "high_sweep", "jelly", "knead", "lie", "lift",
+    "light_pulse", "light_stutter", "map", "metronome", "milker", "mirror",
+    "pain_edge", "pain_shocks", "pain_slow_ramp", "pain_stutter",
+    "power_sweep", "power_sweep_rich", "pulse", "rain", "ration", "ripple",
+    "signature", "sound", "speed_step", "speed_sweep", "stutter",
+    "sweep_drop", "sweep_hold_zero", "swell", "switchback", "tease",
+    "teasing_continuous", "teasing_pulse", "teasing_stutter", "thrust",
+    "tickles", "tide", "trap", "verge",
 })

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""hr_link: the ORDER guard must actually fire, and --check must never link anything.
+
+The guard is the whole point of the helper — linking the strap before the block claims the
+adapter's discovery and makes the block's own scan fail. If this test goes red, models will
+start hitting that trap again.
+"""
+import os
+import sys
+import unittest
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skill" / "vfk250" / "scripts"))
+os.environ.setdefault("K250_HR_ADDR", "F0:99:19:73:25:6C")
+
+import hr_link  # noqa: E402
+
+
+def _unmatchable() -> str:
+    """A driver name no command line can contain — so `ps` can't self-match it.
+
+    A LITERAL bogus name is useless here: `ps -eo cmd` lists the test process itself, whose
+    command line contains that literal.
+    """
+    return "zz-" + uuid.uuid4().hex + ".py"
+
+
+class HrLinkTest(unittest.TestCase):
+    def setUp(self):
+        self._drivers = hr_link.BOX_DRIVERS
+        self._connected = hr_link.connected
+
+    def tearDown(self):
+        hr_link.BOX_DRIVERS = self._drivers
+        hr_link.connected = self._connected
+
+    def test_bogus_driver_list_reads_as_no_block(self):
+        hr_link.BOX_DRIVERS = (_unmatchable(),)
+        self.assertFalse(hr_link.box_running())
+
+    def test_a_present_name_reads_as_a_block(self):
+        hr_link.BOX_DRIVERS = ("ps",)          # always present in `ps -eo cmd`
+        self.assertTrue(hr_link.box_running())
+
+    def test_no_block_refuses_and_never_touches_the_strap(self):
+        hr_link.BOX_DRIVERS = (_unmatchable(),)
+        touched = []
+        hr_link.connected = lambda a: touched.append(a) or False
+        self.assertEqual(hr_link.main([]), 3)
+        self.assertEqual(touched, [], "must REFUSE before it tries to link anything")
+
+    def test_check_is_read_only(self):
+        hr_link.connected = lambda a: False
+        self.assertEqual(hr_link.main(["--check"]), 0)
+
+    def test_already_linked_is_a_noop(self):
+        hr_link.BOX_DRIVERS = ("ps",)          # a block is up
+        hr_link.connected = lambda a: True
+        self.assertEqual(hr_link.main([]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
