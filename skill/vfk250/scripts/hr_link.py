@@ -116,6 +116,8 @@ def stray_holders() -> list[int]:
             continue
         if pid in (me, keep) or "hr_link.py" not in cmd:
             continue
+        if "--check" in cmd or "--release" in cmd:
+            continue          # a read-only probe (or a release) is not a holder
         first = (cmd.split() or [""])[0]
         if "python" in first:
             found.append(pid)

@@ -40,6 +40,35 @@ python3 scripts/hr_modes.py <mode> --cap CAP --secs S                         # 
 
 `gate` fails QUIETLY — the one trap that reads as success. Check `hr-tuning.md` before running it.
 
+### The live cap — move the scene cap mid-run, no restart
+
+`--cap` is the wearer's **CEILING**: it binds, and it is the block's hardcap. The *scene* cap is
+re-read from a state file **every tick** and clamped to that ceiling, so lowering it lands in
+~0.5 s and raising it can never pass the wearer's word:
+
+```
+~/.cache/k250/hr-session.json      {"cap": 70, ...}
+```
+
+Missing, unreadable or nonsense falls back to the ceiling — the safe direction. The clamp is at
+the WRITE, so a drop bites immediately even if a game misbehaves. Changing the ceiling itself
+still needs a restart; changing the scene cap does not.
+
+### After a game: it HOLDS (the warm hold)
+
+A game that ends NORMALLY zeroes the power and KEEPS the block, the strap and the feed. The next
+scene is one `hr_modes` call — **~7 s instead of ~110 s** (adapter cycle, block connect, strap
+link, feed attach). A game that FAILS tears everything down instead; half a session is worse than
+none. The hold leaves a `hr_link` holder owning the adapter (it is holding the STRAP for you, not
+the box — the box's power is independent), so `link_status.py` reports BUSY until you
+`hr_link.py --release`. Not a safety problem, an ownership one.
+
+**A warm hold sets the POWER to 0 — it does NOT pause the driver.** The distinction matters: a
+paused driver holds the box at 0 while ACKing and ignoring every level the next scene sends, and
+a plain level cannot clear a pause. So the hold uses `level 0` (driver still running) rather than
+`zero` (which pauses). If you ever DO pause by hand with `k250_control.py zero`, only
+`k250_control.py resume` will bring it back — levels alone will not.
+
 ## Wire the strap — `hr_link.py` (step 2, then leave it running)
 
 Do this AFTER the block is up: a held discovery owns the adapter, and the block's own scan then
@@ -71,8 +100,10 @@ backwards costs a whole debugging session. `hr_link.py --check` is safe to run a
 ## Safety (structural — do not defeat)
 
 - **Stale HR holds LOW, never escalates** — no fresh sample within ~6 s and the level drops to the
-  floor and HOLDS; it never climbs on silence.
-- `--cap` is the ceiling (the driver clamps again); MA is clamped 1..99.
+  floor and HOLDS; it never climbs on silence. It now SAYS so, once, instead of going silent:
+  silence read as "the mode is broken" and cost a live session to diagnose.
+- `--cap` is the ceiling (the driver clamps again); MA is clamped 1..99. The live scene cap can
+  only ever go UNDER the ceiling.
 - STOP rests at 1% with the link held (not a disconnect); SIGINT/SIGTERM rest the same way; one mode
   at a time.
 - Killing the controller mid-run may leave the box energised (no dead-man timer) — confirm `PW=0`

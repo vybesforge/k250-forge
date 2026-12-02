@@ -40,12 +40,16 @@ import os
 import signal
 import sys
 import time
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import k250_control                      # noqa: E402
 
 TRACE = os.path.expanduser(os.environ.get("K250_HR_TRACE", "~/.cache/k250/hr-live.jsonl"))
+# One state file for the session: the live scene cap, and (once learned) the strap's MAC.
+# Shared with hr_link/hr_drive, so it answers both "how hard may this go" and "which strap".
+SESSION = os.path.expanduser(os.environ.get("K250_SESSION", "~/.cache/k250/hr-session.json"))
 PW_FLOOR = 8.0          # below this reads as off; never send fiddly 1-2% noise
 REST_PW = 1.0           # the "rested" level: barely on, link held, no drop
 MA_MIN, MA_MAX = 1, 99  # box MA units: 1 = slow (~0.25 beat/s), 99 = fast (~4/s)
@@ -68,6 +72,24 @@ def _ma_band(value: float) -> float:
     No conversion happens here -- it is the box's own axis, sent as-is.
     """
     return max(MA_MIN, min(MA_MAX, value))
+
+
+def live_cap(ceiling: float, path: str | None = None) -> float:
+    """The scene cap, re-read EVERY TICK, clamped to the wearer's ceiling.
+
+    The file can only move the cap UNDER the ceiling: the ceiling is an argument, so the
+    wearer's word still binds and a stale or edited file cannot raise it. Missing, unreadable
+    or nonsense -> the ceiling, which is the safe direction.
+    """
+    try:
+        raw = Path(path or SESSION).read_text().strip()
+        try:
+            v = float(json.loads(raw).get("cap"))
+        except (ValueError, AttributeError):
+            v = float(raw)                    # a bare number works too: `echo 70 > file`
+    except Exception:
+        return ceiling
+    return max(0.0, min(ceiling, v))
 
 
 def send(pw: float | None = None, ma: float | None = None, cap: float = 0.0) -> bool:
@@ -235,9 +257,12 @@ BLURB = {
 }
 
 
-def run_mode(name: str, secs: float, cap: float, calib: bool = True, **kw) -> None:
+def run_mode(name: str, secs: float, cap: float, calib: bool = True,
+             capfile: str | None = None, **kw) -> None:
     fn = MODES[name]
     log(f"=== {BLURB[name]} ===")
+    if capfile:
+        log(f"  live cap: re-read from {capfile} every tick, never above {cap:g}%")
     # The blurb is a description, NOT this run's numbers. Print the effective bands
     # beside it, or a reader (especially a small model) tunes off a default that the
     # command line overrode.
@@ -253,27 +278,45 @@ def run_mode(name: str, secs: float, cap: float, calib: bool = True, **kw) -> No
             rest(cap)
             return
         log(f"  baseline HR = {base:.0f} bpm — bands are % of this")
+    # The driver may be PAUSED: a warm hold zeroes by PAUSING it, and a paused driver holds 0
+    # while still ACKING every level we send -- so a scene can come up "running" and be silent,
+    # with nothing in the log to say why. Resume first; a driver that was never paused just acks.
+    k250_control.send("resume")
     # Prove a driver is actually listening BEFORE we pretend to drive it.
-    if not send(pw=PW_FLOOR, cap=cap):
+    if not send(pw=PW_FLOOR, cap=live_cap(cap, capfile)):
         log("  !! NO RUNNING BLOCK ANSWERED — start one with run_block.py first, then retry.")
         return
     st["base"] = base
     t0 = time.time()
     last_print = 0.0
     last_ma = None
+    stale_warned = False
     while time.time() - t0 < secs and not _stop["flag"]:
+        # Re-read the cap EVERY TICK, so a change lands in ~TICK s -- and clamp every write to
+        # it, so a drop bites immediately even if a game misbehaves.
+        c = live_cap(cap, capfile)
         hr, age = hr_now()
         if hr is None or (age is not None and age > STALE):
-            send(pw=PW_FLOOR, ma=MA_MIN, cap=cap)     # stale: hold LOW, never escalate
+            # Announce the transition, once. This branch `continue`s before the periodic print,
+            # so without this the mode goes SILENT while it holds the floor -- and the wearer
+            # just feels nothing, with no idea the feed died.
+            if not stale_warned:
+                log(f"  !! HR STALE (last sample {age:.0f}s ago) — holding at the floor, never "
+                    f"escalating. Re-arm Broadcast HR on the watch.")
+                stale_warned = True
+            send(pw=PW_FLOOR, ma=MA_MIN, cap=c)       # stale: hold LOW, never escalate
             time.sleep(TICK)
             continue
-        pw, ma = fn(st, hr, base=base, cap=cap, **kw)
+        if stale_warned:
+            log("  HR back — resuming")
+            stale_warned = False
+        pw, ma = fn(st, hr, base=base, cap=c, **kw)
         ma = clamp(ma, MA_MIN, MA_MAX)
         # One message slot: send POWER every tick, CHARACTER only when it moved, and wait
         # for each ack so the two never race for the slot.
-        send(pw=pw, cap=cap)
+        send(pw=pw, cap=c)
         if last_ma is None or abs(ma - last_ma) >= 1:
-            send(ma=ma, cap=cap)
+            send(ma=ma, cap=c)
             last_ma = ma
         if time.time() - last_print >= 4:
             last_print = time.time()
@@ -282,6 +325,8 @@ def run_mode(name: str, secs: float, cap: float, calib: bool = True, **kw) -> No
                 extra = f" calm={st.get('calm', 0):.0f}/{float(kw.get('hold', 8.0)):.0f}"
             if name == "gate":
                 extra = " DENIED" if st.get("denied") else ""
+            if capfile:
+                extra += f" cap={c:g}"
             log(f"  t={time.time() - t0:4.0f}s HR={hr:.0f} -> PW={int(pw)} MA={int(ma)}{extra}")
         time.sleep(TICK)
     rest(cap)
@@ -300,10 +345,15 @@ def main(argv=None) -> int:
     name = args[0]
     secs = 40.0
     cap = None
+    capfile = None
     kw: dict = {}
     i = 1
     while i < len(args):
         a = args[i]
+        if a == "--capfile" and i + 1 < len(args):
+            capfile = args[i + 1]
+            i += 2
+            continue
         if i + 1 < len(args) and a in ("--secs", "--cap", "--lo-pct", "--hi-pct",
                                        "--thr-pct", "--limit-pct", "--settle-pct", "--hold"):
             val = float(args[i + 1]); i += 2
@@ -335,11 +385,11 @@ def main(argv=None) -> int:
             for m in ("mirror", "punish", "earned", "gate", "cooldown", "mixed", "reverse"):
                 if _stop["flag"]:
                     break
-                run_mode(m, secs, cap)
+                run_mode(m, secs, cap, capfile=capfile)
                 time.sleep(1.5)
             log("=== TOUR complete — rested at 1% (link held) ===")
         elif name in MODES:
-            run_mode(name, secs, cap, **kw)
+            run_mode(name, secs, cap, capfile=capfile, **kw)
         else:
             print(f"unknown mode {name!r}. one of: {', '.join(MODES)} | tour", file=sys.stderr)
             return 2

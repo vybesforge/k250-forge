@@ -275,6 +275,8 @@ def snapshot(runtime=None, proc=Path('/proc'), connected=None, now=None):
     result['connected_devices'] = connected
     result['bluez_connected'] = connected          # kept for the web app's existing readers
     box_connected = bool(connected and any('kx250' in s.lower() for s in connected))
+    # Computed BEFORE the verdict: a holder with no driver is not an idle adapter.
+    hr_holders = [] if IS_WIN else _hr_holders()
     if len(controllers) > 1:
         action = 'CONFLICT: multiple controllers. Do not scan, connect, reset or start another driver.'
     elif drivers:
@@ -290,9 +292,15 @@ def snapshot(runtime=None, proc=Path('/proc'), connected=None, now=None):
         action = ('UNKNOWN: the link query failed (bluetoothctl on Linux, the Bluetooth PnP '
                   'tree on Windows, system_profiler on macOS). Do not treat this as an '
                   'idle adapter.')
+    elif hr_holders:
+        # A holder with no driver is NOT idle: it holds the adapter, so the next launch would
+        # power-cycle it out from under a live link -- and stage 1 of the wrapper trusts this
+        # verdict. That is exactly the hazard the ownership check exists to prevent.
+        action = ('BUSY: an HR process holds the ADAPTER and no driver is running. Release it '
+                  '(hr_link.py --release) or kill it before launching.')
     else:
         action = 'IDLE: no known driver or named connected box. A single k250-status probe is now appropriate.'
-    result['hr_holders'] = [] if IS_WIN else _hr_holders()
+    result['hr_holders'] = hr_holders
     result['hr_link_holder'] = _hr_link_holder(runtime, now)
     result['assessment'] = action
     if result['hr_holders']:
