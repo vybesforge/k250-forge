@@ -69,6 +69,13 @@ a plain level cannot clear a pause. So the hold uses `level 0` (driver still run
 `zero` (which pauses). If you ever DO pause by hand with `k250_control.py zero`, only
 `k250_control.py resume` will bring it back — levels alone will not.
 
+**Known unknown — do not trust `resume` alone.** In one live run the mode's own `resume` did not
+take: the driver logged no `RESUMED`, and the scene drove at 63–78% into a box that stayed at 0
+for its whole length. The code path is covered by `test_hr_modes`, so the miss is environmental
+and unexplained. The `level 0` hold above makes it moot, but if a scene after a hold feels like
+nothing: `k250_control.py resume`, then re-send the level, then read the box's `PW` echo before
+believing anything.
+
 ## Wire the strap — `hr_link.py` (step 2, then leave it running)
 
 Do this AFTER the block is up: a held discovery owns the adapter, and the block's own scan then
