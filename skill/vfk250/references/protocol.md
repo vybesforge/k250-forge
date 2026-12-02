@@ -93,7 +93,9 @@ Fix, **before every block or HR attempt, not after it breaks**:
 for i in 1 2 3; do bluetoothctl power off; sleep 2; bluetoothctl power on; sleep 2; done
 ```
 
-Three times, not one. It drops the box link, so redo the block afterwards — and note the
+Three times, not one — the controller can re-enumerate while it cycles (the Realtek 0bda:a760 on
+this box went hci4→hci8→hci10→hci0), which is why a single pass does not stick. It drops the box
+link, so redo the block afterwards — and note the
 wedge *returns* after the strap drops mid-scene, so a second HR attempt needs the cycle
 again. A strap that is plainly visible in discovery but will not connect is this, almost
 always.
