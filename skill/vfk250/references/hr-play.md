@@ -69,6 +69,18 @@ a plain level cannot clear a pause. So the hold uses `level 0` (driver still run
 `zero` (which pauses). If you ever DO pause by hand with `k250_control.py zero`, only
 `k250_control.py resume` will bring it back — levels alone will not.
 
+**Two different silences — do not confuse them:**
+
+| how you silence it | what it is | how it comes back |
+|---|---|---|
+| `k250_control.py level 0` | a plain level write | the next `level N` restores it, instantly, no state |
+| `k250_control.py zero` | a LATCHED pause (`PAUSED — PW=0, link held`) | only `k250_control.py resume` |
+
+Use `level 0` to hold the box quiet between scenes (that is what the warm hold does). Use `zero`
+for a deliberate dip *inside* a scene — it latches, so the scene's own level writes cannot undo
+it, and it waits for `resume`. That latch is the feature: a paused driver cannot be re-energised
+by a stray pattern tick.
+
 **Known unknown — do not trust `resume` alone.** In one live run the mode's own `resume` did not
 take: the driver logged no `RESUMED`, and the scene drove at 63–78% into a box that stayed at 0
 for its whole length. The code path is covered by `test_hr_modes`, so the miss is environmental
