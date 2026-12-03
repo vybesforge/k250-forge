@@ -45,7 +45,7 @@ Same result on 2.00.08b in October. Only v1 firmware accepted `PA` (support drop
 - On connect: subscribe, send read-all, WAIT for `FV` (re-ask every ~3 s, up to ~12 s).
 - One BLE client at a time. `link_status.py` answers "is a driver running / is the box connected" on
   Linux (BlueZ), Windows (WinRT: a PnP node exists only while CONNECTED) and macOS.
-- Windows venv python: `$HOME\.vfk250\Scripts\python.exe` (set `$env:VK250_PY`).
+- Windows venv python: `$HOME\.vfk250\Scripts\python.exe` (set `$env:VK250_PY`). Front door: `k250.cmd` or `py scripts\k250 ...`. The HR strap link is Linux-only; driving the box works on all three hosts.
 
 ## The BlueZ wedge (why the adapter cycle is ×3)
 After any connect/disconnect, bleak can raise `org.bluez.Error.InProgress` on the next scan while BlueZ

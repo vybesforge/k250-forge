@@ -29,6 +29,16 @@ def main():
     check("should_cycle is false when skip is set", ba.should_cycle() is False)
     check("cycle returns skipped", ba.cycle(log=lambda *_: None) == "skipped")
     os.environ.pop("K250_SKIP_ADAPTER_CYCLE", None)
+    real_plat = ba.sys.platform
+    try:
+        ba.sys.platform = "win32"
+        check("should_cycle is false on Windows", ba.should_cycle() is False)
+        check("cycle is a no-op on Windows", ba.cycle(log=lambda *_: None) == "skipped")
+        ba.sys.platform = "darwin"
+        check("should_cycle is false on macOS", ba.should_cycle() is False)
+        check("cycle is a no-op on macOS", ba.cycle(log=lambda *_: None) == "skipped")
+    finally:
+        ba.sys.platform = real_plat
 
     # Force the linux path to think a driver is running, without touching bluetoothctl.
     if sys.platform == "linux":

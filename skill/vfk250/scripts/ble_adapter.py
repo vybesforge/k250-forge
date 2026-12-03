@@ -33,6 +33,8 @@ def _run(cmd: list[str], timeout: float = 15) -> subprocess.CompletedProcess:
 
 def box_driver_running() -> bool:
     """True if a box driver is up. If we cannot tell, assume yes (do not cycle)."""
+    if sys.platform != "linux":
+        return False
     try:
         r = _run(["ps", "-eo", "cmd"], timeout=10)
     except Exception:

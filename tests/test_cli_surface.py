@@ -94,6 +94,12 @@ def main():
     check("the help text is the header, not script code",
           "set -u" not in out and "BASH_SOURCE" not in out, out[:120])
     check("it warns that zero is not stop", "ZERO IS NOT STOP" in out.upper())
+    check("help names the Windows front door", "k250.cmd" in out or "Windows" in out, out[:200])
+    cmd = os.path.join(SCRIPTS, "k250.cmd")
+    check("k250.cmd exists", os.path.exists(cmd))
+    body = open(cmd, encoding="utf-8").read()
+    check("k250.cmd is a thin Windows wrapper around k250",
+          "k250" in body and "python" in body.lower() and len(body.splitlines()) <= 20, body[:80])
     check("it names the HR verbs and the never-cat rule",
           all(w in out for w in ("k250 hr", "k250 game", "NEVER `cat`")), out[:200])
     for w in ("hr", "game", "stop", "link", "block"):

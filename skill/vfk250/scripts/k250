@@ -1,6 +1,6 @@
 #!/bin/sh
 ''''exec python3 "$0" "$@" # '''
-HELP = """k250 — the one front door. Run it as `k250 ...` (any of bash/sh/python3 works).
+HELP = """k250 — the one front door. Linux/macOS: `k250 ...` (bash, sh or python3). Windows: `k250.cmd ...` or `py k250 ...`.
 
   k250 hr                          heart rate NOW (`HR 86 (live, 1s old)` or `NO LIVE HR ...`)
   k250 game earned 80 300          START an HR game (mode CAP% SECS), in the background; returns at once
@@ -59,15 +59,27 @@ def game_args(rest):
 
 
 def bleak_python():
-    p = os.environ.get("K250_PY") or os.environ.get("VK250_PY") \
-        or os.path.expanduser("~/.vfk250/bin/python")
-    if os.access(p, os.X_OK):
-        return p
+    """A python that can `import bleak`. Finds ~/.vfk250 on POSIX and on Windows (Scripts\\)."""
     import shutil
     import subprocess
-    py3 = shutil.which("python3")
-    if py3 and subprocess.run([py3, "-c", "import bleak"], capture_output=True).returncode == 0:
-        return py3
+    sys.path.insert(0, DIR)
+    from k250_host import pick_python
+    cands = [pick_python()]
+    for name in ("python3", "python", "py"):
+        w = shutil.which(name)
+        if w:
+            cands.append(w)
+    seen = set()
+    for p in cands:
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        try:
+            if subprocess.run([p, "-c", "import bleak"], capture_output=True,
+                              timeout=30).returncode == 0:
+                return p
+        except Exception:
+            continue
     die("k250: no venv with bleak — set VK250_PY (see the skill's Setup)", 1)
 
 

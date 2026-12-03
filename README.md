@@ -75,12 +75,18 @@ $K/scripts/k250 game stop
 $K/scripts/k250 stop
 ```
 
-On Windows the driver venv lives under `Scripts\` instead of `bin/`:
+On Windows the driver venv lives under `Scripts\` instead of `bin/`. The `k250` script is an sh/python polyglot, so use `k250.cmd` or `py scripts\k250 ...` (do not run it with cmd.exe as a batch file). Driving the box works on Windows, macOS and Linux; the HR strap link (`k250 game`) is Linux-only (`bluetoothctl`).
 
 ```powershell
 py -m venv $HOME\.vfk250
 & "$HOME\.vfk250\Scripts\python.exe" -m pip install bleak
 $env:VK250_PY = "$HOME\.vfk250\Scripts\python.exe"
+$K = "skill\vfk250"   # or the installed skill folder
+
+& $env:VK250_PY $K\scripts\k250 link
+& $env:VK250_PY $K\scripts\k250 block --cap 50 --level 30 --secs 300 --pattern tide
+& $env:VK250_PY $K\scripts\k250 stop
+# or:  $K\scripts\k250.cmd link
 ```
 
 Full operating manual: [`skill/vfk250/SKILL.md`](skill/vfk250/SKILL.md).

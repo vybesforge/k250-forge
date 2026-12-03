@@ -1,7 +1,7 @@
 ---
 name: vfk250
 description: "Use when driving a Kink K250-4S e-stim box over BLE — single or dual channel, with heart-rate monitoring and games."
-version: 4.0.0
+version: 4.2.0
 author: vybesforge
 license: Apache-2.0
 platforms: [linux, macos, windows]
@@ -35,7 +35,11 @@ python3 -m venv ~/.vfk250 && ~/.vfk250/bin/pip install bleak
 export VK250_PY=~/.vfk250/bin/python
 ```
 
-Box: on, LCD at **Options → Remote App Control**, pads on channel 1. By hand on the box, before a session: **Pattern = Stroke** (BLE can't read or set the box's own pattern; Never Manual, a blank slot rejects power) and **Ramp Time = 0** (also not on BLE; otherwise power rises lag ~1 s). Never hardcode a MAC. Windows paths, hosts: `references/protocol.md`.
+Windows (venv under `Scripts\`, not `bin/`): `py -m venv %USERPROFILE%\.vfk250` then
+`%USERPROFILE%\.vfk250\Scripts\pip.exe install bleak`. Run the front door as
+`$K\scripts\k250.cmd VERB` or `py $K\scripts\k250 VERB` (the sh polyglot needs a Unix shell).
+
+Box: on, LCD at **Options → Remote App Control**, pads on channel 1. By hand on the box, before a session: **Pattern = Stroke** (BLE can't read or set the box's own pattern; Never Manual, a blank slot rejects power) and **Ramp Time = 0** (also not on BLE; otherwise power rises lag ~1 s). Never hardcode a MAC. Hosts: Linux, Windows, macOS — see `references/protocol.md`. The HR strap link (`k250 game`) is Linux-only (`bluetoothctl`); driving the box works on all three.
 
 On Linux `run_block.py` power-cycles the Bluetooth adapter ×3 itself before launch. Never do it yourself, never mid-scene.
 

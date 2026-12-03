@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.2.0 — leftover test tools gone; all three OSes drive the box
+
+Version aligned across vfk250v2 and k250-forge.
+
+- **Removed** `tools/ma_stream_diff.py` (a 3.0.0 MA-axis diagnostic, unused by the current
+  suite or the skill). The 14-file stub suite is unchanged in count.
+- **Cross-platform.** Driving the box works on Linux, Windows and macOS. `k250.cmd` is the
+  Windows front door (`py scripts\k250 ...` also works). The venv is found automatically
+  (`~/.vfk250/bin/python` or `~/.vfk250/Scripts/python.exe`). `hr_session` detaches and
+  stops portably: Windows uses `CREATE_NEW_PROCESS_GROUP` / `CREATE_NO_WINDOW` (not POSIX
+  `setsid`), and `os.kill(pid, 0)` is never used as a liveness probe there (it would be
+  TerminateProcess). `ble_adapter.cycle` stays a no-op off Linux. The HR strap link
+  (`k250 game`) still needs `bluetoothctl` and is Linux-only.
+
 ## 4.0.0 — firmware 2.x only, a queue, and an honest heart rate
 
 A breaking release against 3.1.0: firmware v1 is refused, the `pause`/`resume` verbs stay gone,

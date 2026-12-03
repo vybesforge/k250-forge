@@ -30,25 +30,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from link_status import snapshot
-
-
-def _pick_python() -> str:
-    """The interpreter the DRIVER runs under — it must be able to `import bleak`.
-
-    Order: an explicit VK250_PY, else the venv the skill's Setup section creates
-    (`~/.vfk250` — `bin/python` on POSIX, `Scripts/python.exe` on Windows), else the
-    interpreter running this launcher. So following Setup needs no env var on any
-    platform; only a genuinely bleak-less box has to be told which python to use.
-    """
-    env = os.environ.get('VK250_PY')
-    if env:
-        return env
-    base = Path.home() / '.vfk250'
-    for cand in (base / 'bin' / 'python', base / 'Scripts' / 'python.exe'):
-        if cand.exists():
-            return str(cand)
-    return sys.executable
-
+from k250_host import pick_python, detach_kwargs
 
 def _has_bleak(py: str) -> bool:
     """Cheap: turns 'the driver needs bleak' from a driver traceback into a message."""
@@ -136,7 +118,7 @@ def main(argv=None):
     from ble_adapter import cycle as _cycle_adapter
     _cycle_adapter()
 
-    py = _pick_python()
+    py = pick_python()
     if not _has_bleak(py):
         print("REFUSED: the driver needs a python with `bleak` installed, and "
               f"{py!r} has none — nothing was launched. Once per machine:\n"
@@ -163,16 +145,10 @@ def main(argv=None):
     # silently ignored on Windows, so Windows gets its own isolation: a new
     # process GROUP (so a Ctrl+C in the launcher's console never reaches the
     # detached driver) with no console window of its own.
-    detach: dict = {}
-    if os.name == 'nt':
-        detach['creationflags'] = (subprocess.CREATE_NEW_PROCESS_GROUP
-                                   | getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    else:
-        detach['start_new_session'] = True
     with logfile.open('wb') as output:
         child = subprocess.Popen(cmd, cwd=str(SCRIPTS), stdin=subprocess.DEVNULL,
                                  stdout=output, stderr=subprocess.STDOUT,
-                                 close_fds=True, **detach)
+                                 close_fds=True, **detach_kwargs())
     record = {'pid': child.pid, 'log': str(logfile), 'secs': a.secs,
               'level': a.level, 'base': ch1_base, 'peak': ch1_peak,
               'cap': a.cap, 'pattern': a.pattern,

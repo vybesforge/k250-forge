@@ -84,7 +84,16 @@ def _ago(sec: float) -> str:
 
 
 def feed_running() -> bool:
+    """True if an hr_drive.py process is up (Linux/macOS: ps; Windows: CIM)."""
     try:
+        if os.name == "nt":
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+                 "Where-Object { $_.Name -match 'python' -and $_.CommandLine -match 'hr_drive.py' } | "
+                 "ForEach-Object { $_.ProcessId }"],
+                capture_output=True, text=True, timeout=8)
+            return bool((r.stdout or "").strip())
         out = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True,
                              timeout=5).stdout
     except Exception:

@@ -26,7 +26,7 @@ The K250 powers itself OFF after ~10 minutes at PW 0: after a game, start the ne
 Files (all under ~/.cache/k250/): hr-run.log (this run's output), hr-run.json (pid/stage),
 hr-live.json (latest beat + last 60), hr-session.json (the live cap).
 
-Env: VK250_PY (python with bleak; default ~/.vfk250/bin/python), K250_HR_TRACE (HR file).
+Env: VK250_PY (python with bleak; default ~/.vfk250/bin/python or Scripts\\python.exe), K250_HR_TRACE (HR file).
 """
 import argparse
 import json
@@ -41,11 +41,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hr_feed  # noqa: E402
+import k250_host  # noqa: E402
 # The box scripts need `bleak`, and under Hermes sys.executable is Hermes' own venv (no bleak),
-# so prefer the skill's documented venv. VK250_PY always wins if set.
-_VENV = os.path.expanduser("~/.vfk250/bin/python")
-PY = os.environ.get("VK250_PY") or (_VENV if os.path.exists(_VENV) else sys.executable)
-PY_LINK = "python3"                        # hr_link needs only bluetoothctl + stdlib
+# so prefer the skill's documented venv (POSIX bin/ or Windows Scripts/). VK250_PY always wins.
+PY = k250_host.pick_python()
+PY_LINK = sys.executable                   # hr_link needs only bluetoothctl + stdlib
 TRACE = Path(os.environ.get("K250_HR_TRACE")
              or os.path.expanduser("~/.cache/k250/hr-live.json"))
 # One state file for the session: the LIVE scene cap, and (once hr_link learns it) the strap's
@@ -115,9 +115,9 @@ def bg(cmd, log=None):
     if log:
         fh = open(log, "w")
         return subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
-                                start_new_session=True)
+                                **k250_host.detach_kwargs())
     return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True)
+                            **k250_host.detach_kwargs())
 
 
 def tail_of(path, n=3):
@@ -213,6 +213,9 @@ def stage_block(cap, level, secs, carrier=BLOCK_PAT, no_cycle=False):
 
 
 def stage_link(timeout=LINK_WAIT):
+    if sys.platform != "linux":
+        raise Fail("the HR strap link is Linux-only (hr_link uses bluetoothctl)",
+                   "the box itself can still be driven on this host: k250 block / k250 stop")
     # The block's own scan can leave BlueZ discovery ON, and hr_link then REFUSES by design --
     # "discovery is already ON but no hr_link owns it". Clear it so hr_link can take it over.
     if "Discovering: yes" in sh(["bluetoothctl", "show"]).stdout:
@@ -231,7 +234,7 @@ def stage_link(timeout=LINK_WAIT):
             raise Fail("hr_link did not leave the strap up", tail_of(logf))
         time.sleep(3)
     try:
-        os.killpg(p.pid, signal.SIGTERM)
+        k250_host.kill_group(p.pid)
     except OSError:
         pass
     raise Fail(f"the strap did not link in {timeout}s",
@@ -251,7 +254,7 @@ def stage_feed(timeout=FEED_WAIT):
             return p
         time.sleep(2)
     try:
-        os.killpg(p.pid, signal.SIGTERM)
+        k250_host.kill_group(p.pid)
     except OSError:
         pass
     # hr_drive's own last words say WHY (no advertiser / Broadcast HR off / watch asleep) --
@@ -267,7 +270,7 @@ def stage_game(mode, cap, secs, feed=None):
     log(f"      running {mode} for {secs}s at cap {cap:g}% (live cap: {SESSION})")
     p = subprocess.Popen([PY, script("hr_modes.py"), mode,
                           "--cap", str(cap), "--secs", str(secs), "--capfile", str(SESSION)],
-                         start_new_session=True)
+                         **k250_host.detach_kwargs())
     try:
         while True:
             rc = p.poll()
@@ -280,7 +283,7 @@ def stage_game(mode, cap, secs, feed=None):
     finally:
         if p.poll() is None:                 # gentle: the mode rests the block on SIGTERM
             try:
-                os.killpg(p.pid, signal.SIGTERM)
+                k250_host.kill_group(p.pid)
                 p.wait(timeout=15)
             except Exception:
                 pass
@@ -302,11 +305,7 @@ def log_path():
 
 
 def _alive(pid):
-    try:
-        os.kill(int(pid), 0)
-    except (OSError, TypeError, ValueError):
-        return False
-    return True
+    return k250_host.alive(pid)
 
 
 def read_run():
@@ -373,7 +372,7 @@ def teardown(feed):
     log("[teardown]")
     if feed is not None and feed.poll() is None:
         try:
-            os.killpg(feed.pid, signal.SIGTERM)
+            k250_host.kill_group(feed.pid)
         except OSError:
             pass
     r = sh([PY, script("k250_stop.py")])
@@ -436,7 +435,7 @@ def cmd_status():
 def cmd_stop():
     rec = read_run()
     if rec and rec.get("state") in ("starting", "running") and _alive(rec.get("pid")):
-        os.kill(int(rec["pid"]), signal.SIGTERM)       # its own teardown does the real work
+        k250_host.signal_stop(rec["pid"])               # its own teardown does the real work
         t0 = time.time()
         while _alive(rec["pid"]) and time.time() - t0 < STOP_WAIT:
             time.sleep(1)
@@ -473,8 +472,8 @@ def launch_detached(a):
     lp.parent.mkdir(parents=True, exist_ok=True)
     with open(lp, "w") as fh:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=fh,
-                             stderr=subprocess.STDOUT, start_new_session=True,
-                             close_fds=True)
+                             stderr=subprocess.STDOUT, close_fds=True,
+                             **k250_host.detach_kwargs())
     write_run(state="starting", pid=p.pid, mode=a.mode, cap=a.cap, secs=a.secs,
               started=time.time(), log=str(lp), stage="starting", rc=None, ended=None)
     print(f"STARTED {a.mode} game, pid {p.pid} — it runs on its own (up to ~3 min to link the "
@@ -514,7 +513,7 @@ def run_chain(a):
     def _term(signum, frame):
         raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, _term)
+    k250_host.install_stop_handler(_term)
 
     rc = None
     feed = None

@@ -276,19 +276,20 @@ def test_sigterm_is_trapped():
     calls = []
     silence(m, calls)          # stubs teardown TOO -- a unit test must never poke the box
     handlers = {}
-    real = m.signal.signal
+    host = m.k250_host
+    real = host.install_stop_handler
 
-    def _sig(sig, fn):
-        handlers[sig] = fn
-        return real(sig, fn)
+    def _install(fn):
+        handlers["fn"] = fn
+        return real(fn)
 
-    m.signal.signal = _sig
+    host.install_stop_handler = _install
     try:
         run_quietly(m, ["mixed", "--cap", "10", "--secs", "5", "--no-cycle"])
     finally:
-        m.signal.signal = real
-    check("main installed a SIGTERM handler", m.signal.SIGTERM in handlers)
-    h = handlers.get(m.signal.SIGTERM)
+        host.install_stop_handler = real
+    check("main installed a stop handler", "fn" in handlers)
+    h = handlers.get("fn")
     if h is None:
         return
     try:
@@ -399,9 +400,9 @@ def test_feed_death_stops_the_game():
         def wait(self, timeout=None):
             return 0
 
-    real_popen, real_killpg = m.subprocess.Popen, m.os.killpg
+    real_popen, real_kg = m.subprocess.Popen, m.k250_host.kill_group
     m.subprocess.Popen = lambda *a, **k: Game()
-    m.os.killpg = lambda pid, sig: Game.killed.append((pid, sig))
+    m.k250_host.kill_group = lambda pid: Game.killed.append((pid, "stop"))
     m.time.sleep = lambda s: None
     try:
         try:
@@ -410,7 +411,7 @@ def test_feed_death_stops_the_game():
         except m.Fail as e:
             check("raised Fail when the feed died", "feed died" in e.what, e.what)
     finally:
-        m.subprocess.Popen, m.os.killpg = real_popen, real_killpg
+        m.subprocess.Popen, m.k250_host.kill_group = real_popen, real_kg
     check("the game's group was told to stop", any(pid == Game.pid for pid, _ in Game.killed),
           str(Game.killed))
 
@@ -537,6 +538,35 @@ def test_parsers():
         check(f"block_state -> {want}", got == want, got)
 
 
+def test_detach_and_alive_are_portable():
+    print("\nREGRESSION: detach and liveness are portable (Windows os.kill(pid, 0) is TerminateProcess)")
+    import k250_host as h
+    real = h.os.name
+    try:
+        h.os.name = "posix"
+        d = h.detach_kwargs()
+        check("posix detach is a new session", d == {"start_new_session": True}, str(d))
+        h.os.name = "nt"
+        d = h.detach_kwargs()
+        check("windows detach is a new process group, no console",
+              d.get("creationflags") == h.CREATE_NEW_PROCESS_GROUP | h.CREATE_NO_WINDOW
+              and "start_new_session" not in d, str(d))
+    finally:
+        h.os.name = real
+    check("this process is alive", h.alive(os.getpid()))
+    check("a clearly-dead pid is not", not h.alive(999999999))
+    check("garbage is not alive", not h.alive(None) and not h.alive("nope"))
+    src = open(SCRIPTS / "k250_host.py", encoding="utf-8").read()
+    a, b = src.index("def _alive_windows"), src.index("\ndef ", src.index("def _alive_windows") + 1)
+    check("the Windows liveness probe never uses os.kill (that would be TerminateProcess)",
+          "os.kill" not in src[a:b] and "OpenProcess" in src[a:b])
+    src_s = open(SCRIPTS / "hr_session.py", encoding="utf-8").read()
+    check("hr_session no longer calls killpg or start_new_session itself",
+          "killpg" not in src_s and "start_new_session" not in src_s)
+    check("pick_python looks for the Windows venv path",
+          "Scripts" in src and "python.exe" in src)
+
+
 def test_trace_fresh():
     print("\ntrace freshness (the gate before the game starts)")
     m = load()
@@ -570,6 +600,7 @@ def main():
     test_link_tolerates_already_linked()
     test_stray_discovery_cleared()
     test_parsers()
+    test_detach_and_alive_are_portable()
     test_trace_fresh()
     print()
     if FAILS:
