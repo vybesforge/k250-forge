@@ -16,7 +16,7 @@ construction:
   * Per-channel ceilings (--hardcap ch1, --hardcap2 ch2) are clamped on EVERY
     write, on top of the per-channel slew limiter.
   * Ceilings come from the CALLER — the wearer's word this session, or the
-    companion web page's sliders. This driver reads no limits file.
+    caller's ceiling. This driver reads no limits file.
   * REFUSES when channel 2 is requested but not Active/plugged (never silently
     drives one channel when two were asked for), and REFUSES unknown firmware.
   * Stop/SIGINT/exit zeroes EVERY driven channel and echoes state.

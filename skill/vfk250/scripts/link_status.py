@@ -274,7 +274,7 @@ def snapshot(runtime=None, proc=Path('/proc'), connected=None, now=None):
     if connected is None:
         connected = connected_devices()
     result['connected_devices'] = connected
-    result['bluez_connected'] = connected          # kept for the web app's existing readers
+    result['bluez_connected'] = connected          # alias of the connected list, kept for older readers
     box_connected = bool(connected and any('kx250' in s.lower() for s in connected))
     # Computed BEFORE the verdict: a holder with no driver is not an idle adapter.
     hr_holders = [] if IS_WIN else _hr_holders()

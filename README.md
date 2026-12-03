@@ -10,22 +10,25 @@ Two halves, one repo:
 | [`skill/vfk250/`](skill/vfk250/) | A [Hermes Agent](https://hermes-agent.nousresearch.com/docs) skill: lean V2 driver manual + self-contained scripts | any Hermes profile — drop it in the skills directory and the agent can drive the box |
 | [`web/`](web/) | Companion web app: FastAPI bridge + single-page UI (chat personas, per-channel ceilings, stim queue, portrait generation) | anyone — runs standalone, no Hermes required |
 
-The engine layer (BLE client, codec, 65-pattern waveform engine, stop) comes
-from [k250-forge](https://github.com/vybesforge/k250-forge) (Apache-2.0, see
-[NOTICE](NOTICE)). V2 adds:
+This repo holds the BLE driver, the Hermes skill, and the companion web UI
+(Apache-2.0, see [NOTICE](NOTICE)). Firmware **2.x only**. The front door for the
+skill is `scripts/k250` (Linux/macOS: `bash`, `sh` or `python3`; Windows: `k250.cmd`
+or `py scripts\k250 ...`).
 
-- **One front door** — `scripts/k250` (works under `bash`, `sh` or `python3`). A control queue
-  (`control/NNNNNNNNN.json`) carries mid-scene messages; one ceiling per channel is applied at
-  the final write. `zero` is not stop; there is no `pause`/`resume`.
+V2 adds:
+
+- **One front door** — `scripts/k250`. A control queue (`control/NNNNNNNNN.json`) carries
+  mid-scene messages; one ceiling per channel is applied at the final write. `zero` is
+  not stop; there is no `pause`/`resume`.
 - **One driver, one or two channels** — `k250_play2.py` gives every channel its
   own waveform frame and ceiling; AC-select + power writes are atomic under one
   lock, so a value can never land on the wrong channel.
-- **Caller ceilings** — the cap comes from the wearer's word this session (or
-  the web page's sliders), enforced in both the launcher and the driver. No
-  limits file to drift.
+- **Caller ceilings** — the cap comes from the wearer's word this session, enforced
+  in both the launcher and the driver. No limits file to drift.
 - **Detached HR games** — `k250 game MODE CAP SECS` starts the chain in the background and
   returns at once; `k250 hr` is the only way to read the heart rate (it will not present a
   stale sample as current); `k250 game stop` ends it. A game and a pattern never run together.
+  The HR strap link is Linux-only (`bluetoothctl`); driving the box works on all three OSes.
 - **Honest channel detection** — plug status is read from the box's `CA` array
   (the `PA` pattern slots lie about it; see the protocol reference).
 - **Fail-closed everywhere** — unknown firmware, unplugged requested channel,
@@ -41,7 +44,7 @@ from [k250-forge](https://github.com/vybesforge/k250-forge) (Apache-2.0, see
   box echoes `PW=0`, and a driver that can't confirm zero exits with an
   unconfirmed-zero code rather than claiming success.
 
-## The safety contract (both halves)
+## The safety contract
 
 1. A ceiling is obtained from the wearer **per session**; nothing drives without one.
 2. Channel 1 only unless the wearer says channel 2 is wired and placed. **Current never crosses the heart or chest.**
@@ -98,7 +101,7 @@ Web app setup: [`web/README.md`](web/README.md).
 
 ## Hardware
 
-[Kink K250-4S](https://kinkstore.com) 4-channel e-stim power box, firmware
+[Kink K250-4S](https://kinkstore.com) 4-channel e-stim box, firmware
 **2.x only** — the driver refuses any other major. Update at
 https://www.kinkstore.com/estim/firmware/ . BLE name `Kx250-4S`. Hosts: Linux (BlueZ), Windows
 (WinRT) and macOS —

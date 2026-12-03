@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.2.1 — this repo is the skill; the web UI is not here
+
+The `web/` tree left this repo in 3.0.3 (`git subtree split` into vfk250-web). README, NOTICE
+and the GitHub About still described a "Hermes skill + companion web app". They now describe
+this repo as the skill and its tests only. The companion UI lives in k250-forge (`web/`)
+and in vfk250-web; it was not deleted from either. Firmware 2.x only, no pause/resume,
+detached `k250` HR games, Linux/Windows/macOS for driving the box, HR strap Linux-only.
+
 ## 4.2.0 — leftover test tools gone; all three OSes drive the box
 
 Version aligned across vfk250v2 and k250-forge.
