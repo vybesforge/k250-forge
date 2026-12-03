@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""`zero` must hold power at 0 WITHOUT ending the session; `kill` must end it.
+"""`zero` must write PW=0 WITHOUT ending the session; `kill` must end it.
 
 These are different acts and they used to share one button. This guards the split:
 
-  * a running driver acts on `zero` by writing PW=0 on EVERY live channel, and
-    the run keeps its link, its deadline and its `stop=False`;
-  * `resume` puts him back on the pattern's own level — the write cache must not
-    swallow that as "unchanged";
+  * a running driver acts on `zero` by writing PW=0 on EVERY live channel (or a
+    named one), and the run keeps its link, its deadline and its `stop=False`;
+  * pattern ticks after a zero stay at 0 until an explicit `level` or `pattern`;
+    slew is reset so a tick cannot interpolate from the old level;
+  * there is no `resume`;
   * `kill` is the one that ends the run;
   * a command nobody picked up is reported as such, never as a zero. "No driver
     answered" and "the box is at zero" are different claims and only one of them
@@ -17,7 +18,6 @@ Drives the REAL Player against a stub box; no radio, no box.
 Run: python3 tests/test_control_pause.py
 """
 import asyncio
-import json
 import os
 import sys
 import tempfile
@@ -72,25 +72,45 @@ def new_player(channels=(0,)):
     return pl, box
 
 
-async def test_pause_holds_zero():
-    print("\nzero: hold at 0, link and session intact")
+async def test_zero_holds_until_level_or_pattern():
+    print("\nzero: hold at 0 until level or pattern, link and session intact")
     pl, box = new_player()
+    pl.level_ref[0] = 20.0
+    pl.level_now[0] = 20.0
+    pl.pw_refresh = 0          # write every tick so the hold is visible
 
     await pl.w(20)
     check("running at the pattern level sends PW=20", box.pw_writes[-1] == "20",
           str(box.pw_writes))
 
-    pl.paused = True
+    await pl.force_zero()
     box.sent.clear()
     await pl.w(20)
-    check("paused clamps the pattern's level to 0", box.pw_writes[-1] == "0",
+    check("after zero, a pattern tick stays at 0", box.pw_writes[-1] == "0",
           str(box.pw_writes))
-    check("paused does NOT end the run", pl.stop is False)
+    check("zero does NOT end the run", pl.stop is False)
+    check("ch1 is in the zero hold", 0 in pl.zero_hold)
 
-    pl.paused = False
+    # slew must not climb off the old 20 toward 0 on a later tick
+    pl.max_rate = 5.0
+    pl._ch_last[0] = (20.0, 0.0)          # pretend slew still remembered 20
+    # force_zero already reset slew; a second zero must too
+    await pl.force_zero()
     box.sent.clear()
     await pl.w(20)
-    check("after resume the pattern level returns", box.pw_writes[-1] == "20",
+    check("a held tick is 0 even if slew had a stale high value",
+          box.pw_writes[-1] == "0", str(box.pw_writes))
+
+    # level lifts the hold. Default slew is unlimited; this test is about the
+    # hold, not the rate limiter, so clear the limiter used above.
+    pl.max_rate = 0.0
+    pl._ch_last.clear()
+    pl.zero_hold.discard(0)
+    pl.level_now[0] = 20.0
+    pl._pw_sent = {}
+    box.sent.clear()
+    await pl.w(20)
+    check("after level, the pattern level returns", box.pw_writes[-1] == "20",
           str(box.pw_writes))
 
 
@@ -147,10 +167,12 @@ async def test_level_moves_shape_without_restart():
           box.pw_writes[-1] == "85", str(box.pw_writes))
 
 
-async def test_watch_control_zero_and_resume():
+async def test_watch_control_zero_and_level():
     print("\nwatch_control: a message to the live driver, acked")
     pl, box = new_player()
     pl.deadline = None
+    pl.level_ref[0] = 20.0
+    pl.level_now[0] = 20.0
 
     task = asyncio.create_task(pl.watch_control())
     await asyncio.sleep(0.3)                       # let it settle on "no message"
@@ -159,24 +181,47 @@ async def test_watch_control_zero_and_resume():
     ack = await control.ack_wait(msg["seq"], 3.0)
     check("zero is acknowledged, tied to its seq", ack is not None and ack.get("seq") == msg["seq"],
           str(ack))
-    check("driver reports itself paused", (ack or {}).get("state") == "paused", str(ack))
+    check("driver reports the zero, not a pause", (ack or {}).get("state") == "zeroed", str(ack))
     check("driver reports which channels it zeroed", (ack or {}).get("channels") == [1],
           str(ack))
-    check("paused after zero", pl.paused is True)
+    check("ch1 is held after zero", 0 in pl.zero_hold)
     check("still alive after zero (link kept)", pl.stop is False)
     check("box was actually driven to 0", box.pw_writes and box.pw_writes[-1] == "0",
           str(box.pw_writes))
 
+    pl._pw_sent = {}
+    box.sent.clear()
+    await pl.w(20)
+    check("a pattern tick after zero stays at 0", box.pw_writes[-1] == "0",
+          str(box.pw_writes))
+
     msg = control.send("resume")
     ack = await control.ack_wait(msg["seq"], 3.0)
-    check("resume acknowledged", (ack or {}).get("state") == "running", str(ack))
-    check("not paused after resume", pl.paused is False)
+    check("a leftover resume is refused, not honoured",
+          (ack or {}).get("state") == "resume-gone", str(ack))
+    check("resume does not lift the hold", 0 in pl.zero_hold)
 
     msg = control.send("level", level=33, channel=0)
     ack = await control.ack_wait(msg["seq"], 3.0)
     check("level acknowledged", (ack or {}).get("state") == "level", str(ack))
     check("driver holds the new level", pl.level_now.get(0) == 33.0, str(pl.level_now))
+    check("level lifts the zero hold", 0 not in pl.zero_hold)
     check("still running after a level change", pl.stop is False)
+
+    pl._pw_sent = {}
+    box.sent.clear()
+    await pl.w(20)                        # designed peak, scaled 20 * 33/20
+    check("after level, pattern ticks are live again",
+          box.pw_writes and box.pw_writes[-1] != "0", str(box.pw_writes))
+
+    # hold again, then a pattern swap lifts it
+    msg = control.send("zero")
+    ack = await control.ack_wait(msg["seq"], 3.0)
+    check("second zero holds again", 0 in pl.zero_hold and (ack or {}).get("state") == "zeroed")
+    msg = control.send("pattern", name="tease")
+    ack = await control.ack_wait(msg["seq"], 3.0)
+    check("pattern acknowledged", (ack or {}).get("state") == "pattern", str(ack))
+    check("pattern lifts the zero hold", 0 not in pl.zero_hold)
 
     msg = control.send("kill")
     ack = await control.ack_wait(msg["seq"], 3.0)
@@ -208,7 +253,7 @@ async def test_speed_lock():
     task = asyncio.create_task(pl.watch_control())   # a driver must be listening
     await asyncio.sleep(0.3)
 
-    pl._ma = None
+    pl._ma_sent.clear()
     box.sent.clear()
     await pl.ma(60)
     check("unlocked, the pattern's own value goes out as-is (60 -> box MA 60)",
@@ -219,7 +264,7 @@ async def test_speed_lock():
     check("speed acknowledged", (ack or {}).get("state") == "speed", str(ack))
     check("driver holds the lock", pl.ma_lock == 95.0, str(pl.ma_lock))
 
-    pl._ma = None
+    pl._ma_sent.clear()
     box.sent.clear()
     await pl.ma(20)                        # the pattern keeps sweeping...
     vals = [o.get("MA") for o in box.sent if "MA" in o]
@@ -230,7 +275,7 @@ async def test_speed_lock():
     ack = await control.ack_wait(msg["seq"], 3.0)
     check("--auto released the lock", pl.ma_lock is None, str(pl.ma_lock))
 
-    pl._ma = None
+    pl._ma_sent.clear()
     box.sent.clear()
     await pl.ma(20)
     check("the wave drives character again (20 -> box MA 20)",
@@ -270,7 +315,7 @@ async def test_pattern_swap():
 
 async def test_stale_command_ignored():
     print("\nstale command: a message to a PREVIOUS driver is not obeyed")
-    # The control file persists on disk. A leftover "zero" must not pause a run
+    # The control file persists on disk. A leftover "zero" must not hold a run
     # that starts after it — that is how a fresh block once began already at 0.
     control.send("zero")
     await asyncio.sleep(1.1)                       # the next driver starts LATER
@@ -278,12 +323,12 @@ async def test_stale_command_ignored():
     pl, box = new_player()
     task = asyncio.create_task(pl.watch_control())
     await asyncio.sleep(0.6)
-    check("a stale zero does NOT pause a fresh run", pl.paused is False)
+    check("a stale zero does NOT hold a fresh run", not pl.zero_hold)
     check("a fresh run is not driven to zero by it", not box.pw_writes, str(box.pw_writes))
 
     msg = control.send("zero")                     # ...but a live one still lands
     ack = await control.ack_wait(msg["seq"], 3.0)
-    check("a command sent AFTER start IS obeyed", (ack or {}).get("state") == "paused", str(ack))
+    check("a command sent AFTER start IS obeyed", (ack or {}).get("state") == "zeroed", str(ack))
     check("and the box is driven to 0", box.pw_writes and box.pw_writes[-1] == "0",
           str(box.pw_writes))
 
@@ -297,7 +342,7 @@ async def test_stale_command_ignored():
 def test_control_file_roundtrip():
     print("\ncontrol file: atomic round trip, seq increments")
     m1 = control.send("zero")
-    m2 = control.send("resume")
+    m2 = control.send("level", level=10)
     check("seq increments", m2["seq"] == m1["seq"] + 1, f"{m1['seq']} -> {m2['seq']}")
     back = control.read_control()
     check("what was written is what is read", back == m2, str(back))
@@ -397,12 +442,57 @@ async def test_pattern_swap_is_consumed():
             pass
 
 
+async def test_dual_zero_resets_slew_and_holds():
+    print("\nDualPlayer: zero under the lock, slew reset, ticks stay at 0")
+    box = FakeBox()
+    pl = play2.DualPlayer(box, 50.0, 30.0)
+    pl.channels = [0, 1]
+    pl.level_ref[0] = 40.0
+    pl.level_now[0] = 40.0
+    pl.pw_refresh = 0
+    pl.max_rate = 5.0
+    await pl.w_ch(0, 40)
+    check("ch1 was at 40 before zero", box.pw_writes[-1] == "40", str(box.pw_writes))
+
+    chans = await pl.force_zero()
+    check("default zero hits every live channel", chans == [1, 2], str(chans))
+    check("both channels are held", pl.zero_hold == {0, 1}, str(pl.zero_hold))
+
+    box.sent.clear()
+    await pl.w_ch(0, 40)
+    await pl.w_ch(1, 25)
+    check("held dual ticks stay at 0 (no slew from the old 40)",
+          box.pw_writes and all(v == "0" for v in box.pw_writes), str(box.pw_writes))
+    check("the session is still up", pl.stop is False)
+
+    # lift only ch1. Unlimited slew so the hold (not the limiter) is what's tested.
+    pl.max_rate = 0.0
+    pl._ch_last.clear()
+    pl.zero_hold.discard(0)
+    pl._pw_sent = {}
+    box.sent.clear()
+    await pl.w_ch(0, 40)
+    await pl.w_ch(1, 25)
+    check("after lifting ch1, ch1 leaves 0",
+          "40" in box.pw_writes, str(box.pw_writes))
+    # ch2 still held — last write to ch2 must be 0 if any
+    ch2_pw = []
+    selected = None
+    for o in box.sent:
+        if "AC" in o:
+            selected = int(o["AC"])
+        if "PW" in o and selected == 1:
+            ch2_pw.append(o["PW"])
+    check("ch2 stays at 0 while still held", not ch2_pw or ch2_pw[-1] == "0", str(ch2_pw))
+
+
 async def main():
     test_control_file_roundtrip()
-    await test_pause_holds_zero()
+    await test_zero_holds_until_level_or_pattern()
     await test_force_zero_every_channel()
     await test_level_moves_shape_without_restart()
-    await test_watch_control_zero_and_resume()
+    await test_watch_control_zero_and_level()
+    await test_dual_zero_resets_slew_and_holds()
     await test_stale_command_ignored()
     await test_speed_lock()
     await test_pattern_swap()

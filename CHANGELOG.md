@@ -1,5 +1,48 @@
 # Changelog
 
+## 4.0.0 — firmware 2.x only, a queue, and an honest heart rate
+
+A breaking release against 3.1.0: firmware v1 is refused, the `pause`/`resume` verbs stay gone,
+and the warm hold is gone too. Teardown is always cold. Confirmed on the box (fw 2.00.09) and in
+the stub suite.
+
+- **Firmware 2.x only.** v1 is refused (it was the last firmware that accepted a `PA` write). The box's own pattern and Ramp Time are not on BLE: set Pattern = Stroke and Ramp Time = 0 by hand.
+- **The warm hold is gone.** Every ending of an HR game (finish, stop, signal, failure, or the feed dying) zeroes the box, releases the strap, marks the HR file stopped and clears the lock/pid files.
+- **HR-107: a stale heart rate is never current.** A foreground tool timeout killed the HR chain;
+  `hr-live.json` kept the last beat and a model `cat`'d it as live. Now: `hr_session.py` starts the
+  chain DETACHED (own session, log `~/.cache/k250/hr-run.log`) and returns one line at once, with
+  `hr` / `status` / `stop` subcommands; every ending (finish, stop, signal, failure, feed death)
+  tears down cold, marks the HR file `stopped` and clears `hr-game.lock` / `hr_link.pid`; startup
+  clears stale ones; a game stops if its feed dies. `k250 hr` (`hr_feed.hr_now`) prints
+  `HR 86 (live, 1s old)` or `NO LIVE HR (last 107, 4m old, feed stopped)`, never a stale number as
+  current. The HR file carries a capped 60-beat ring (rebuilt per session). The warm hold and
+  `--cold` are gone (teardown is always cold). `k250` is now an sh/python3 front door
+  (`hr game stop link block` added); the other scripts also run under `bash` or `python3`.
+  SKILL.md gives exact `$K/scripts/k250 ...` commands. New `tests/test_hr_stale.py`.
+- **HR game and pattern are mutually exclusive.** Games need a carrier block (`flat`/`tide`). The
+  driver publishes `driver-state.json`; a game takes `hr-game.lock`. `hr_modes` / `hr_drive`
+  refuse a non-flat block, the driver refuses a non-flat `pattern` swap mid-game, `run_block`
+  refuses a non-flat start under a game. One game at a time. Clear reason, exit 3.
+- **Control channel is an append-only queue** (`control/NNNNNNNNN.json`, per-seq acks). A `zero`
+  can no longer be lost behind the next message; `kill` runs first and supersedes its batch, and
+  nothing lifts it. Any `level` (a person's or an HR game's) lifts a `zero`.
+- **HR carriers are `flat` (default) and `tide`.** `pattern` now swaps every driven channel (ch2
+  too) unless `--channel N` names one. HR still drives channel 1 only.
+- **`hr_session.py` and `read_state.py` added** (from the live Hermes profile): the whole HR chain
+  in one command, without its own adapter cycle (run_block does it), on the lean `hr-live.json`
+  trace, `--carrier flat|tide`; a read-only box dump that refuses while a driver owns the link.
+- **Docs:** the box powers itself off after ~10 min at PW 0 — park at 1 between scenes. Power rises
+  lagging ~1 s is the box's own Ramp Time setting (not on BLE): set it to 0 by hand. The box's own
+  pattern (set Stroke by hand) cannot be read or set over BLE on fw 2.x — probed, refused/ignored.
+- **Lean pass:** SKILL.md and references cut by about a third; `hr-tuning.md` merged into
+  `hr-play.md`; removed dead code (DFU/RLE helpers, `flush_repeats`, `pct`, `channel_window`,
+  `PA_WRITABLE`, unused imports/locals) and stale `k250_show` references.
+- **One ceiling per channel.** `channel_caps` / `cap_for` (a dead V2 leftover) are gone; `ceilings`
+  is enforced once at the final PW write, under the lock, after scaling and slew, floored to an
+  integer (12.6 -> 12). `Player` now owns `w_ch` / `ma_ch` / `force_zero` and the lock.
+- **Caches:** `speed` clears the MA cache on every channel; the channel select (AC) is re-sent
+  every ~2 s and on every zero.
+
 ## 3.1.0 — a cap you can move, a hold that was a trap, and a silence that lied
 
 On-the-box session against fw 2.00.09 with a live HR game running. Two things asked for by the

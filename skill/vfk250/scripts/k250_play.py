@@ -23,9 +23,9 @@ import math
 import random
 import time
 
-from k250_codec import READ_ALL, PATTERN_NAMES
+from k250_codec import PATTERN_NAMES
 
-from k250_ble import K250, find
+from k250_ble import K250
 import k250_control as control
 
 T0 = time.time()
@@ -35,34 +35,38 @@ def log(*a):
     print(f"[{time.time()-T0:6.1f}]", *a, flush=True)
 
 
-def pct(p: float) -> str:
-    """A percent, in the units the box wants. the box takes the percent itself."""
-    return str(int(round(p)))
-
-
 class Player:
     def __init__(self, k: K250, hardcap: float):
         self.k = k
-        self.hardcap = hardcap
+        # ONE CEILING PER CHANNEL, ONE PLACE. `ceilings[ch]` (percent, 0-based ch) is
+        # the most power this session may ever write to that channel. It is enforced
+        # once, at the final PW write, under the write lock, AFTER level scaling and
+        # slew — nothing a pattern, a `level 100`, or a slew ramp does can get past
+        # it. A channel with no entry has ceiling 0 (fail closed). `hardcap` is
+        # channel 1's ceiling, kept as the name the patterns read to size themselves.
+        self.hardcap = float(hardcap)
+        self.ceilings: dict[int, float] = {0: self.hardcap}
         self.stop = False
         self.last = None
         self.ma_top = 100.0           # the box's own MA axis top. ONE axis: 0 slow, 100 fast.
         self.sweep_period = 8.0       # seconds per full speed sweep
         self.channels = [0]           # live channels (the driver sets these)
-        self._ch = None
         self.deadline = None          # absolute time the run must end by
         self.max_rate = 0.0           # max POWER change, percent per second (0 = unlimited)
-        self._last_p = None
-        self._last_t = None
-        self.channel_window = 0.4     # seconds to hold one channel before rotating
-        self._last_rotate = 0.0
-        self.channel_caps = {}        # {"1": {"power":50,"frequency":100}, ...}
         self._ch_last = {}            # per-channel slew state
         self._pw_sent = {}            # per-channel (value, timestamp) of the last PW write
-        # PAUSED: power held at 0 on every live channel while the link and the
-        # session stay up. Set by `k250_control.py zero`, cleared by `resume`.
-        # NOT the same as `stop` — a stop ends the run; this is the beat between.
-        self.paused = False
+        self._ma_sent: dict[int, tuple[str, float]] = {}   # same, for MA
+        # ONE LOCK for everything that touches the box. select+write is atomic, so a
+        # value computed for one channel can never land on another, and a zero can
+        # never interleave with a pattern tick.
+        self._lock = asyncio.Lock()
+        self._ch = None               # the channel the box currently has selected
+        self._ch_at = 0.0             # when we last told it
+        # ZERO HOLD: `k250_control.py zero` writes PW=0 and keeps the link.
+        # Pattern ticks cannot re-energise a held channel. Cleared only by an
+        # explicit `level` or `pattern` command — there is no resume.
+        # NOT the same as `stop`: a stop ends the run.
+        self.zero_hold: set[int] = set()
         # Live level control: `level N` moves the whole pattern SHAPE so its
         # designed peak lands on N — it does not flatten the wave, because the
         # wave is the scene and the level is only where it sits. Keyed by channel
@@ -79,21 +83,34 @@ class Player:
         # BLE and they are set by hand. These are ours, sent as PW, and they are
         # swappable without touching the link.
         self.pattern_next: str | None = None
+        self.pattern_next_chans: list[int] | None = None   # None = every driven channel
         # Seconds before an unchanged power value is re-sent anyway as a safety
         # net. Keeps the box's LCD quiet without ever leaving it silently stale.
         # 0 = write power on every tick.
         self.pw_refresh = float(os.environ.get("K250_PW_REFRESH", "2.0"))
+        # Same idea for the channel SELECT (AC): re-sent when the box might have
+        # drifted off the channel we think it is on. See `select`.
+        self.ac_refresh = float(os.environ.get("K250_AC_REFRESH", str(self.pw_refresh)))
+        # Which patterns this driver is running (published for the HR exclusivity
+        # check — see k250_control.driver-state).
+        self.patterns_running: list[str] = []
+        self.ac_settle = 0.04         # pause after an AC select, for the box to switch
 
-    def cap_for(self, ch: int, kind: str, fallback):
-        """Per-channel cap, else the caller's. `ch` is 0-based; the caps are keyed
-        by 1-based channel. Different channels sit on different skin -- a cap that is
-        right for one placement is wrong for another."""
-        c = (self.channel_caps or {}).get(str(ch + 1)) or {}
-        v = c.get(kind)
-        return fallback if v is None else v
+    def ceiling(self, ch: int) -> float:
+        """The most power this session may write to channel `ch` (0-based)."""
+        return self.ceilings.get(ch, 0.0)
+
+    def publish_state(self) -> None:
+        control.write_driver_state(self.patterns_running, list(self.channels))
+
+    def _limit(self, ch: int, p: float) -> float:
+        return max(0.0, min(p, self.ceiling(ch)))
 
     def _slew_ch(self, ch: int, p: float) -> float:
-        rate = self.cap_for(ch, "slew", self.max_rate) or 0.0
+        """Limit how fast POWER may move, in percent per second. Distinct from the
+        ceiling: a gentle ceiling reached in one jump still hurts. Only power is
+        rate-limited — MA jumps are the point of several patterns and stay instant."""
+        rate = self.max_rate or 0.0
         if rate <= 0:
             return p
         now = time.time()
@@ -111,103 +128,69 @@ class Player:
         self._ch_last[ch] = (p, now)
         return p
 
-    def _slew(self, p: float) -> float:
-        """Limit how fast POWER may move, in percent per second.
+    async def select(self, ch: int, force: bool = False):
+        """Point the box at channel `ch` (AC).
 
-        Distinct from the ceiling: a slow ceiling reached in one jump still
-        hurts. Only power is rate-limited -- frequency (MA) jumps are the
-        point of several patterns and must stay instant."""
-        if self.max_rate <= 0:
-            return p
+        Skipped only while the box is KNOWN to be there: same channel, told within
+        `ac_refresh` seconds, and not `force`d. AC is never read back, so a box that
+        drifted (a dropped frame, its own UI) would otherwise stay on the wrong
+        channel for the rest of the run and every PW would land on it. The cost of
+        re-asserting is one tiny frame per `ac_refresh` per channel. Zero writes
+        always force it — a zero must not trust a cache."""
         now = time.time()
-        if self._last_p is None:
-            self._last_p, self._last_t = p, now
-            return p
-        dt = max(now - self._last_t, 1e-6)
-        allowed = self.max_rate * dt
-        if p > self._last_p + allowed:
-            p = self._last_p + allowed
-        elif p < self._last_p - allowed:
-            p = self._last_p - allowed
-        self._last_p, self._last_t = p, now
-        return p
-
-    async def select(self, ch: int):
-        if getattr(self, "_ch", None) == ch:
+        if not force and self._ch == ch and (now - self._ch_at) < self.ac_refresh:
             return
-        self._ch = ch
+        self._ch, self._ch_at = ch, now
         await self.k.send({"AC": str(ch)})
-        await asyncio.sleep(0.04)
+        await asyncio.sleep(self.ac_settle)
 
-    async def w(self, p: float):
-        """Write power. Skips the write when the box already holds this value.
+    def _final(self, ch: int, p: float) -> int:
+        """The integer that actually goes on the wire. The LAST ceiling check, and
+        it floors the ceiling: 12.6% must never round UP to a PW of 13."""
+        top = int(math.floor(self.ceiling(ch)))
+        return max(0, min(int(round(p)), top))
 
-        The box HOLDS `PW` once set: no re-sending on a timer, and an `MA` write
-        doesn't clear it. What DOES zero it is a **pattern change (`PA`)** — and
-        A pattern change drops this cache to force the next write, so that case is
-        covered explicitly rather than by brute force.
+    async def _write_pw(self, ch: int, p: float, zero: bool = False):
+        """The ONE place power leaves this process. Caller holds the lock.
 
-        Sending it unconditionally was insurance against a "dropped write" that
-        never happened (retracted) — and it cost a redundant frame on every tick,
-        which is what makes the box's own LCD churn while a pattern runs. A
-        keepalive (`pw_refresh`, default 2 s) still re-sends an unchanged value, so
-        if anything ever does zero the power silently, the pattern self-heals
-        instead of running silent. `K250_PW_REFRESH=0` restores write-every-tick.
-
-        Multi-channel: PW applies to the SELECTED channel, so when more than
-        one channel is live we select-and-write each in turn. Every pattern
-        therefore drives all plugged channels without knowing about them."""
-        p = max(0.0, min(p, self.hardcap))
-
-        # A PAUSED run stays at zero on every live channel. This is the whole
-        # mechanism: every pattern in the file routes its power through w(), so
-        # clamping here holds him at nothing without any pattern knowing about
-        # pause, and without the driver ever letting go of the link. Zero writes
-        # still go through, so the tick doubles as a keepalive at zero.
-        if self.paused:
-            p = 0.0
-        else:
-            p = self._scaled(p, 0)
-
-        # Pick the channel we're writing to.
-        # MULTI-CHANNEL PULLED (2026-09-18): the engine drives ch1 ONLY. The
-        # rotation branch that walked channels 2-4 is gone entirely — nothing may
-        # select-and-write a second channel, whatever CA reports.
-        ch = 0
-        await self.select(ch)
-
-        # Clamp and rate-limit for THIS channel. Different channels can sit on
-        # very different skin, so a single global ceiling is the wrong shape.
-        p = max(0.0, min(p, self.cap_for(ch, "power", self.hardcap)))
-        p = self._slew_ch(ch, p)
-
-        # A STOPPED run must never raise power again. `stop` is set on a stop request
-        # and on abort; without this, a write already in flight can land AFTER the
-        # stop's zero and briefly re-energise the box. Zero writes still go through,
-        # so the shutdown path is unaffected.
-        if self.stop and p > 0:
-            return
-
-        # Skip the write if the box already holds this exact value on this channel.
-        # The box PERSISTS PW (verified on the box): it does not need re-sending, and
-        # those redundant frames are what make its own LCD churn while driving.
-        # This halves the frame rate on flat-power patterns.
-        #
-        # A keepalive still goes out every `pw_refresh` seconds, because PW is
-        # never read back: if something we don't know about ever zeroes it, the
-        # pattern self-heals within the keepalive rather than running silent.
-        # K250_PW_REFRESH=0 writes on every tick instead.
-        v = pct(p)
+        Skips the write when the box already holds this value on this channel: the
+        box PERSISTS PW, and redundant frames only make its LCD churn. A keepalive
+        (`pw_refresh`, default 2 s) still re-sends an unchanged value, so if
+        anything silently zeroes the power the pattern self-heals instead of
+        running silent. `K250_PW_REFRESH=0` writes every tick. Zero never skips."""
+        v = str(self._final(ch, p))
         now = time.time()
         last = self._pw_sent.get(ch)
-        if last is not None and last[0] == v and (now - last[1]) < self.pw_refresh:
+        if (not zero and last is not None and last[0] == v
+                and (now - last[1]) < self.pw_refresh):
             return
-        self._pw_sent[ch] = (v, now)
+        await self.select(ch, force=zero)
+        self._pw_sent[ch] = (v, time.time())
         await self.k.send({"PW": v})
+
+    async def w_ch(self, ch: int, p: float):
+        """Write power to ONE channel. Everything is decided UNDER THE LOCK, in
+        this order: zero-hold -> level scale -> ceiling -> slew -> write. A pattern
+        tick therefore cannot interleave with a zero, and the ceiling is applied
+        to the final number, after every transformation that could raise it."""
+        async with self._lock:
+            if ch in self.zero_hold:
+                p = 0.0
+            else:
+                p = self._limit(ch, self._scaled(p, ch))
+                p = self._slew_ch(ch, p)
+            # A STOPPED run must never raise power again: a write in flight can
+            # otherwise land AFTER the stop's zero. Zero writes still go through.
+            if self.stop and p > 0:
+                return
+            await self._write_pw(ch, p)
+
+    async def w(self, p: float):
+        """Write power on channel 1 (the single-channel entry point)."""
+        await self.w_ch(0, p)
 
     async def hold(self, secs: float, p: float, tick: float = 0.1):
         end = time.time() + secs
-        t = time.time()
         while time.time() < end:
             if self.stop or self.expired():
                 return
@@ -222,8 +205,8 @@ class Player:
         a wave to hit a number throws away the scene to hit a figure. No level has
         been set (`level_now` missing) means the pattern runs as authored.
 
-        This can only ever be brought back down by the caller's clamp to the
-        hardcap afterwards — the ceiling is not negotiable from here.
+        This is a SHAPE, not a cap: whatever it produces is still clamped to the
+        channel's ceiling afterwards. The ceiling is not negotiable from here.
         """
         ref = self.level_ref.get(ch)
         now = self.level_now.get(ch)
@@ -233,102 +216,151 @@ class Player:
             return 0.0
         return p * (now / ref)
 
-    async def force_zero(self) -> list[int]:
-        """Write PW=0 on EVERY live channel, now, without dropping the link.
+    async def force_zero(self, chans: list[int] | None = None) -> list[int]:
+        """Write PW=0 on the targeted channels, now, without dropping the link.
 
-        `zero` must not mean "the channel we happened to be writing to". A zero
-        that leaves another plugged channel energised is not a zero, so this
-        walks the channels the box actually reported live and writes each one —
-        the same per-channel obligation k250_stop.py carries, minus the kill.
+        Default is every live channel: a zero that leaves another plugged
+        channel energised is not a zero. Pass `chans` (0-based) to target one.
 
-        Returns the 1-based channels zeroed, so the caller can report exactly
-        what it did rather than that it "stopped".
+        The hold and the slew reset are set BEFORE any await — so a pattern tick
+        that gets the lock first sees the hold and writes 0 — and the zero itself
+        goes out under the write lock, with the channel select re-asserted. A write
+        already in flight finishes first; the zero is always the LAST word.
+        The hold is lifted by `level` or `pattern`, not by resume.
+
+        Returns the 1-based channels zeroed.
         """
-        chans = list(self.channels) or [0]
-        self._pw_sent = {}
-        for ch in chans:
-            await self.select(ch)
-            await self.k.send({"PW": "0"})
-            await asyncio.sleep(0.05)
-        # Seed the write cache with zero so `resume` is guaranteed to re-send the
-        # pattern's own level (the cache would otherwise skip it as unchanged).
-        self._pw_sent = {ch: ("0", time.time()) for ch in chans}
-        return [c + 1 for c in chans]
+        targets = list(chans) if chans is not None else (list(self.channels) or [0])
+        now = time.time()
+        self.zero_hold.update(targets)
+        for ch in targets:
+            self._ch_last[ch] = (0.0, now)
+        async with self._lock:
+            for ch in targets:
+                await self._write_pw(ch, 0.0, zero=True)
+                await asyncio.sleep(0.05)
+                self._ch_last[ch] = (0.0, time.time())
+        return [c + 1 for c in targets]
 
     async def watch_control(self) -> None:
-        """Act on the pause/resume channel for as long as this run lasts.
+        """Act on the control queue for as long as this run lasts.
 
         The box has ONE BLE link and this driver owns it, so a mid-scene change
-        cannot arrive as a second client. It arrives as a message on the control
-        file instead — see k250_control.py.
+        cannot arrive as a second client. It arrives as a message in the control
+        queue instead — see k250_control.py. The queue is append-only (one file per
+        seq), so two messages sent inside one poll are BOTH delivered, in order:
+        a `zero` can no longer be overwritten by a `level` that follows it. A `kill`
+        in the batch goes first and the rest of the batch is dropped.
 
         Every command is acked, tied to the seq that asked for it, so the caller
         can tell "the driver did it" from "nobody was listening" — which are very
         different, and only one of them means the box is at zero.
         """
         # A message written BEFORE this run began is not an instruction to THIS
-        # run. The control file persists on disk, so without this guard the next
-        # driver to start reads the last thing said to its predecessor and obeys
-        # it — which is how a fresh block began life already paused at zero.
+        # run. The queue persists on disk, so without this guard the next driver
+        # to start reads what was said to its predecessor and obeys it.
         since = time.time()
-        last_seq = None
+        last_seq = control.latest_seq()
         while not self.stop:
-            msg = control.read_control()
-            if msg and float(msg.get("ts", 0) or 0) < since:
-                msg = None                      # stale: said to a previous driver
-            if msg and msg.get("seq") != last_seq:
-                last_seq = msg.get("seq")
-                cmd = msg.get("cmd")
-                try:
-                    await self._apply_control(msg, cmd)
-                except Exception as e:
-                    # One failing command must NEVER deafen this channel for the
-                    # rest of the run: a mid-scene zero/kill still has to land, and
-                    # silence must never read as success. Say it failed, keep listening.
-                    control.ack(msg, "error", {"where": cmd, "error": e.__class__.__name__})
-                    log(f"CONTROL ERROR on {cmd!r}: {e.__class__.__name__} — channel still live")
+            batch = control.pending(last_seq)
+            if batch:
+                last_seq = batch[-1][0]
+                live = [m for _, m in batch if float(m.get("ts", 0) or 0) >= since]
+                kills = [m for m in live if m.get("cmd") == "kill"]
+                if kills:
+                    for m in live:
+                        if m is not kills[0]:
+                            control.ack(m, "superseded-by-kill")
+                    live = kills[:1]
+                for msg in live:
+                    cmd = msg.get("cmd")
+                    try:
+                        await self._apply_control(msg, cmd)
+                    except Exception as e:
+                        # One failing command must NEVER deafen this channel for
+                        # the rest of the run: a mid-scene zero/kill still has to
+                        # land, and silence must never read as success.
+                        control.ack(msg, "error",
+                                    {"where": cmd, "error": e.__class__.__name__})
+                        log(f"CONTROL ERROR on {cmd!r}: {e.__class__.__name__} — channel still live")
+                control.prune(last_seq)
             await asyncio.sleep(0.15)
 
     async def _apply_control(self, msg: dict, cmd) -> None:
         """Apply ONE control message. Split out of `watch_control` so a failure in
-        a handler is caught and acked there instead of killing the loop — a live
-        `speed` on the dual driver raised out of the task and left the run with no
-        working zero/pause channel."""
-        if cmd == "zero" and not self.paused:
-            self.paused = True
-            chans = await self.force_zero()
-            control.ack(msg, "paused", {"channels": chans})
-            log(f"PAUSED — PW=0 on channels {chans}, link held")
-        elif cmd == "resume" and self.paused:
-            self.paused = False
-            self._pw_sent = {}
-            control.ack(msg, "running")
-            log("RESUMED — back to the pattern's own level")
+        a handler is caught and acked there instead of killing the loop."""
+        if cmd == "zero":
+            targets = None
+            if msg.get("channel") is not None:
+                targets = [int(msg["channel"])]
+                if targets[0] not in self.ceilings:
+                    control.ack(msg, "zero-refused",
+                                {"channel": targets[0] + 1, "why": "channel not driven here"})
+                    log(f"ZERO REFUSED: ch{targets[0] + 1} is not driven by this run")
+                    return
+            chans = await self.force_zero(targets)
+            control.ack(msg, "zeroed", {"channels": chans})
+            log(f"ZERO — PW=0 on channels {chans}, link held")
+        elif cmd == "resume":
+            # Removed: a zero is lifted by `level` or `pattern`, not resume.
+            control.ack(msg, "resume-gone")
+            log("RESUME is gone — lift a zero with level N or pattern NAME")
         elif cmd == "level" and msg.get("level") is not None:
             ch = int(msg.get("channel", 0) or 0)
-            self.level_now[ch] = max(0.0, float(msg["level"]))
-            self._pw_sent = {}          # force the new level out at once
-            control.ack(msg, "level",
-                        {"level": self.level_now[ch], "channel": ch + 1})
-            log(f"LEVEL -> {self.level_now[ch]:g}% on ch{ch + 1}")
+            if ch not in self.ceilings:
+                control.ack(msg, "level-refused",
+                            {"channel": ch + 1, "why": "channel not driven here"})
+                log(f"LEVEL REFUSED: ch{ch + 1} is not driven by this run")
+            elif self.stop:
+                # KILL / STOP IS FINAL. Nothing raises power on a run that is ending.
+                control.ack(msg, "level-refused", {"channel": ch + 1, "why": "stopping"})
+                log("LEVEL REFUSED: the run is stopping")
+            else:
+                # Any level lifts a zero — a person's or an HR game's (source "hr").
+                self.zero_hold.discard(ch)
+                self.level_now[ch] = max(0.0, float(msg["level"]))
+                self._pw_sent = {}      # force the new level out at once
+                control.ack(msg, "level",
+                            {"level": self.level_now[ch], "channel": ch + 1})
+                log(f"LEVEL -> {self.level_now[ch]:g}% on ch{ch + 1}")
         elif cmd == "speed" and msg.get("ma") is not None:
             v = float(msg["ma"])
             self.ma_lock = None if v < 0 else v
-            self._ma = None                     # force the write out
+            self._ma_sent.clear()               # force the write out, every channel
             if self.ma_lock is not None:
                 await self.ma(self.ma_lock)
             control.ack(msg, "speed", {"speed": self.ma_lock})
             log("SPEED -> " + ("pattern (auto)" if v < 0 else f"{v:g} locked"))
         elif cmd == "pattern" and msg.get("name"):
             name = str(msg["name"])
-            if name in PATTERN_NAMES:
-                self.pattern_next = name
-                control.ack(msg, "pattern", {"pattern": name})
-                log(f"PATTERN -> {name}")
-            else:
+            held = control.hr_lock_holder()
+            targets = list(self.channels)
+            if msg.get("channel") is not None:
+                targets = [int(msg["channel"])]
+            if any(c not in self.channels for c in targets):
+                control.ack(msg, "pattern-refused",
+                            {"pattern": name, "why": "channel not driven here"})
+                log(f"PATTERN REFUSED: ch{targets[0] + 1} is not driven by this run")
+            elif name not in PATTERN_NAMES:
                 # Say so rather than pretending to have switched him.
                 control.ack(msg, "pattern-refused", {"pattern": name})
                 log(f"PATTERN REFUSED: '{name}' is not one of {PATTERN_NAMES}")
+            elif held and name not in control.HR_CARRIERS:
+                control.ack(msg, "pattern-refused",
+                            {"pattern": name, "why": "hr-game",
+                             "who": held.get("who")})
+                log(f"PATTERN REFUSED: a heart-rate game ({held.get('who')}) is running "
+                    f"and owns the power. Stop it first, or use pattern "
+                    f"{' / '.join(control.HR_CARRIERS)}.")
+            else:
+                # Every driven channel by default (ch2 too, in a dual run), or the one
+                # named. A swap lifts the zero hold on the channels it changes.
+                self.zero_hold.difference_update(targets)
+                self.pattern_next = name
+                self.pattern_next_chans = targets
+                control.ack(msg, "pattern", {"pattern": name,
+                                             "channels": [c + 1 for c in targets]})
+                log(f"PATTERN -> {name} on ch{', ch'.join(str(c + 1) for c in targets)}")
         elif cmd == "kill" and not self.stop:
             self.stop = True
             control.ack(msg, "stopping")
@@ -344,31 +376,31 @@ class Player:
         whole composition must check this or they overshoot the requested time."""
         return self.deadline is not None and time.time() > self.deadline
 
-    def ma_cap(self) -> float:
-        """Highest frequency allowed across the live channels (MA value)."""
-        if not self.channels:
-            return self.ma_top
-        return min(self.cap_for(ch, "frequency", self.ma_top) for ch in self.channels)
-
-    async def ma(self, value: float):
-        """Set the CHARACTER axis (the box calls it Multi Adjust; the app calls it 'speed').
+    async def ma_ch(self, ch: int, value: float):
+        """Set the CHARACTER axis on ONE channel (the box calls it Multi Adjust;
+        the app calls it 'speed'). Same atomicity and keepalive as PW.
 
         ONE AXIS, and it is the box's own: 0 is the SLOWEST end, 100 is the FASTEST.
-        The number goes out as-is -- no scaling, no apex of our own, and no inverted twin
-        of this axis anywhere in this file.
-
-        Anything above the top is clamped by ma_cap(), so an over-range value is simply
-        the top of the axis. The box holds MA and PW independently -- writing MA does not
-        clear PW. Only a PATTERN CHANGE (PA) zeroes them."""
-        # A LOCKED frequency wins over whatever the pattern is asking for.
-        if self.ma_lock is not None:
+        The number goes out as-is -- no scaling, no apex of our own, and no inverted
+        twin of this axis anywhere in this file. Over-range is simply the top of the
+        axis. The box holds MA and PW independently -- writing MA does not clear PW.
+        Only a PATTERN CHANGE (PA) zeroes them."""
+        if self.ma_lock is not None:          # `speed N` wins over the pattern
             value = self.ma_lock
-        num = round(max(0.0, min(value, self.ma_cap())))
-        v = str(int(num))
-        if getattr(self, "_ma", None) == v:
-            return
-        self._ma = v
-        await self.k.send({"MA": v})
+        v = str(int(max(0.0, min(value, self.ma_top))))
+        async with self._lock:
+            now = time.time()
+            last = self._ma_sent.get(ch)
+            if last is not None and last[0] == v and (now - last[1]) < self.pw_refresh:
+                return
+            await self.select(ch)
+            self._ma_sent[ch] = (v, time.time())
+            await self.k.send({"MA": v})
+
+    async def ma(self, value: float):
+        """Apply the character (MA) to EVERY driven channel."""
+        for ch in (self.channels or [0]):
+            await self.ma_ch(ch, value)
 
 
 # ---------------------------------------------------------- research patterns
@@ -393,7 +425,6 @@ class Player:
 #   PW  the box takes the PERCENT itself -- verified on the box's own LCD: writing 30
 #       shows 30 %.
 #   PA  the box refuses every pattern write over BLE; it is set by hand on the box.
-PA_WRITABLE = False        # the box refuses PA writes over BLE
 
 
 def _major(fv) -> str:
@@ -1234,7 +1265,6 @@ async def p_ascend(pl: Player, base: float, peak: float, secs: float):
     """BOTH axes climbing together: MA slides 100 -> 0 (fast end to slow end) while
     power ramps base -> peak. Verdict source: crawl proved MA lifts the feel with
     power held flat; this adds the power rise on top of it."""
-    ma_top = pl.ma_top
     t0 = time.time()
     rise = secs * 0.75
     while time.time() - t0 < secs and not pl.stop:
@@ -1249,7 +1279,6 @@ async def p_ascend(pl: Player, base: float, peak: float, secs: float):
 async def p_swell(pl: Player, base: float, peak: float, secs: float):
     """ascend, but it comes back down: MA 100 -> 0 -> 100 (fast, slow, fast) and
     power base -> peak -> base. A full breath in and out."""
-    ma_top = pl.ma_top
     t0 = time.time()
     up = secs * 0.45
     down = secs * 0.45

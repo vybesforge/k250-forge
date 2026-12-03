@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""K250-4S — INSTANT STOP. Zeroes power on every live channel and exits.
+''''exec "$(p=${VK250_PY:-$HOME/.vfk250/bin/python}; [ -x "$p" ] && echo "$p" || echo python3)" "$0" "$@" # '''
+__doc__ = """K250-4S — INSTANT STOP. Zeroes power on every live channel and exits.
 
 Designed to be safe to run at any time, including while a pattern is playing:
 first kills any running pattern process (so it can't re-send power), then
@@ -31,11 +32,11 @@ PS_POSIX = ["ps", "-eo", "pid=,comm=,args="]
 # Windows has no `ps`. Ask PowerShell for the pid + command line of anything running the engine;
 # one "pid,commandline" line per match, so there is nothing to unquote.
 # `$_.Name -match 'python'` is load-bearing: the PowerShell process running THIS query has
-# `k250_play|k250_show` in its own command line, so a CommandLine-only filter matches itself and
+# `k250_play` in its own command line, so a CommandLine-only filter matches itself and
 # the stop tries to kill the query it just ran (WinError 87, the process is already gone).
 PS_WINDOWS = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
               "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'python' -and "
-              "$_.CommandLine -match 'k250_play|k250_show' } "
+              "$_.CommandLine -match 'k250_play' } "
               "| ForEach-Object { \"$($_.ProcessId),$($_.CommandLine)\" }"]
 
 
@@ -49,7 +50,7 @@ def parse_posix(text, mine):
         pid, comm, args = parts
         if "python" not in comm.lower():          # macOS reports "Python"
             continue
-        for token in ("k250_play", "k250_show"):
+        for token in ("k250_play",):
             if token in args and "k250_stop" not in args and pid.isdigit() and int(pid) != mine:
                 out.append(int(pid))
                 break
@@ -63,7 +64,7 @@ def parse_windows(text, mine):
         pid, _, args = line.strip().partition(",")
         if not pid.strip().isdigit():
             continue
-        if "k250_play" in args or "k250_show" in args:
+        if "k250_play" in args:
             if "k250_stop" in args or int(pid) == mine:
                 continue
             out.append(int(pid))
@@ -87,7 +88,7 @@ def player_pids():
 
 
 def kill_players():
-    """Kill any running k250_play / k250_show so nothing re-sends power after we zero it.
+    """Kill any running k250_play* so nothing re-sends power after we zero it.
 
     On Windows, os.kill(pid, SIGTERM) is TerminateProcess — abrupt, which is what a stop
     wants, and it runs NO exit handler at all: the explicit PW=0 writes below are the ones

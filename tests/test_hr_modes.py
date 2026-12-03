@@ -98,6 +98,77 @@ def main():
     check("MA is clamped to 1..99 (the games never take either end), not rescaled",
           su == [1, 1, 50, 99, 99], str(su))
 
+    print("\nhr_modes — the live cap file (re-read every tick, clamped to the ceiling):")
+    f = os.path.join(tempfile.mkdtemp(prefix="cap-"), "session.json")
+
+    def put(text):
+        with open(f, "w") as fh:
+            fh.write(text)
+
+    check("missing file -> the ceiling", hm.live_cap(90, f) == 90)
+    put(json.dumps({"cap": 50}))
+    check("{'cap': 50} -> 50", hm.live_cap(90, f) == 50)
+    put(json.dumps({"cap": 200}))
+    check("a file ABOVE the ceiling is CLAMPED to it", hm.live_cap(90, f) == 90)
+    put("nonsense")
+    check("garbage -> the ceiling (the safe direction)", hm.live_cap(90, f) == 90)
+    put(json.dumps({"watch_mac": "F0:99:19:73:25:6C"}))
+    check("no 'cap' key -> the ceiling", hm.live_cap(90, f) == 90)
+    _real = hm.SESSION
+    hm.SESSION = os.path.join(tempfile.mkdtemp(prefix="cap-"), "absent.json")
+    check("no capfile argument -> the default state file, absent -> the ceiling",
+          hm.live_cap(90) == 90)
+    hm.SESSION = _real
+
+    # The whole point: a change lands MID-RUN. Drive run_mode with a fake shell and flip the
+    # file under it.
+    caps = []
+    real_send, real_hr = hm.send, hm.hr_now
+    hm.send = lambda pw=None, ma=None, cap=0.0: (caps.append(cap), True)[1]
+    hm.hr_now = lambda: (90.0, 0.0)
+    put(json.dumps({"cap": 60}))
+
+    def flip():
+        time.sleep(0.6)
+        put(json.dumps({"cap": 20}))
+
+    threading.Thread(target=flip, daemon=True).start()
+    try:
+        hm.run_mode("mixed", 1.4, 90.0, calib=False, capfile=f)
+    finally:
+        hm.send, hm.hr_now = real_send, real_hr
+    check("the cap came DOWN mid-run without a restart", 60 in caps and 20 in caps,
+          str(sorted(set(caps))))
+    check("and never exceeded the wearer's ceiling", max(caps) <= 90.0, str(max(caps)))
+
+    # A stale feed must not be SILENT: the wearer feels the floor and needs to know why.
+    print("\nhr_modes — a dead feed is announced, not silent:")
+    sent, msgs = [], []
+    real_send, real_hr, real_log = hm.send, hm.hr_now, hm.log
+    hm.send = lambda pw=None, ma=None, cap=0.0: (sent.append(pw), True)[1]
+    hm.hr_now = lambda: (95.0, 99.0)          # a sample 99 s old -> STALE
+    hm.log = msgs.append
+    try:
+        hm.run_mode("mixed", 1.1, 40.0, calib=False)
+    finally:
+        hm.send, hm.hr_now, hm.log = real_send, real_hr, real_log
+    check("it SAYS the feed went stale", any("STALE" in m for m in msgs), str(msgs[-2:]))
+    check("it says how to fix it", any("Broadcast HR" in m for m in msgs), str(msgs[-2:]))
+    check("and it holds at the FLOOR, never at the cap",
+          all(p is None or p in (hm.PW_FLOOR, hm.REST_PW) for p in sent), str(sent))
+
+    print("\nhr_modes — a new scene does NOT send resume:")
+    cmds = []
+    real_csend, real_send2, real_hr2 = hm.k250_control.send, hm.send, hm.hr_now
+    hm.k250_control.send = lambda cmd, **k: (cmds.append(cmd), True)[1]
+    hm.send = lambda pw=None, ma=None, cap=0.0: True
+    hm.hr_now = lambda: (95.0, 0.0)
+    try:
+        hm.run_mode("mixed", 1.0, 40.0, calib=False)
+    finally:
+        hm.k250_control.send, hm.send, hm.hr_now = real_csend, real_send2, real_hr2
+    check("resume is not issued", "resume" not in cmds, str(cmds[:5]))
+
     print("\nhr_modes — control channel is acked vs refused:")
     send_msg = {}
 
@@ -130,17 +201,30 @@ def main():
     check("no driver -> send() returns False (the abort path)",
           hm.send(pw=20.0, cap=50.0) is False)
 
-    print("\nhr_modes — HR trace read + staleness:")
-    trace = os.path.join(tmp, "hr.jsonl")
-    with open(trace, "w") as f:
-        f.write(json.dumps({"hr": 77, "t": time.time()}) + "\n")
+    print("\nhr_modes — latest HR file + staleness:")
+    from hr_feed import write_hr, read_hr
+    trace = os.path.join(tmp, "hr-live.json")
+    write_hr(trace, 77)
+    write_hr(trace, 88)                       # must REPLACE, not append
     hm.TRACE = trace
     hr, age = hm.hr_now()
-    check("fresh trace parses", hr == 77 and age is not None and age <= hm.STALE, f"{hr},{age}")
-    with open(trace, "w") as f:
-        f.write(json.dumps({"hr": 90, "t": time.time() - 60.0}) + "\n")
+    check("fresh file parses the latest sample", hr == 88 and age is not None and age <= hm.STALE,
+          f"{hr},{age}")
+    with open(trace, encoding="utf-8") as f:
+        body = f.read()
+    check("the file holds one JSON object, not a growing log",
+          body.count('"hr"') == 1 and "\n{" not in body, body[:80])
+    # stale: write a sample in the past via the raw file
+    import json as _json
+    tmpf = trace + ".tmp"
+    with open(tmpf, "w", encoding="utf-8") as f:
+        _json.dump({"hr": 90, "t": time.time() - 60.0}, f)
+    os.replace(tmpf, trace)
     hr, age = hm.hr_now()
-    check("stale trace is detectable", age is not None and age > hm.STALE, f"{age}")
+    check("stale sample is detectable", age is not None and age > hm.STALE, f"{age}")
+    hr2, age2 = read_hr(trace)
+    check("read_hr agrees with hr_now", hr2 == hr and age2 is not None and age2 > hm.STALE,
+          f"{hr2},{age2}")
 
     print("\nhr_drive — refusals (no MAC guessing, no capping by default):")
     os.environ.pop("K250_HR_ADDR", None)

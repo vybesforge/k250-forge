@@ -15,7 +15,6 @@ for a FRESH report rather than trusting whatever happens to be in `last`.
 
 Run: python3 tests/test_ble_resync.py
 """
-import json
 import os
 import sys
 

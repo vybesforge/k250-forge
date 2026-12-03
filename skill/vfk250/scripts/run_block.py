@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""vfk250 run_block — one bounded K250 pattern block, launched detached.
+''''exec "$(p=${VK250_PY:-$HOME/.vfk250/bin/python}; [ -x "$p" ] && echo "$p" || echo python3)" "$0" "$@" # '''
+__doc__ = """vfk250 run_block — one bounded K250 pattern block, launched detached.
 
 V2 contract:
   * The CEILING comes from the caller (--cap / --cap2): the wearer's word this
@@ -112,11 +113,28 @@ def main(argv=None):
         print('REFUSED: ' + '; '.join(errs), flush=True)
         return 2
 
+    # A heart-rate game and a pattern do not run together: while one owns the power,
+    # a block may only start on the plain flat carrier.
+    from k250_control import hr_lock_holder, carrier_problem
+    _held = hr_lock_holder()
+    _bad = carrier_problem([a.pattern] + ([a.pattern2] if dual else [])) if _held else None
+    if _bad:
+        print(f"REFUSED: a heart-rate game ({_held.get('who')}) owns the power. "
+              f"Start with --pattern flat (or tide)" + (" --pattern2 flat" if dual else "")
+              + ", or stop the game first.", flush=True)
+        return 3
+
     state = snapshot()
     if not state['assessment'].startswith('IDLE:'):
         print('BLOCKED: ' + state['assessment'] + ' Report once; do not retry or recover.',
               flush=True)
         return 3
+
+    # Linux BlueZ: after a prior connect/disconnect the adapter can wedge so the
+    # child's own scan fails InProgress and looks like "box gone". The cycle
+    # drops every link, so it only runs now, while IDLE. Mid-scene it must not.
+    from ble_adapter import cycle as _cycle_adapter
+    _cycle_adapter()
 
     py = _pick_python()
     if not _has_bleak(py):

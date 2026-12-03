@@ -48,7 +48,7 @@ if os.environ.get("K250_TOUR_TEST") != "1":
 
 SCRATCH = tempfile.mkdtemp(prefix="hr-tour-test-")
 os.environ["XDG_CACHE_HOME"] = SCRATCH
-TRACE = os.path.join(SCRATCH, "hr-live.jsonl")
+TRACE = os.path.join(SCRATCH, "hr-live.json")
 os.environ["K250_HR_TRACE"] = TRACE
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -57,6 +57,7 @@ sys.path.insert(0, SCRIPTS)
 
 import k250_codec                                    # noqa: E402
 import hr_modes as hm                                # noqa: E402
+from hr_feed import write_hr                         # noqa: E402
 
 RUNTIME = k250_codec.runtime_dir()
 os.makedirs(RUNTIME, exist_ok=True)
@@ -82,9 +83,7 @@ class TraceWriter(threading.Thread):
     def run(self):
         while not self._stop:
             ph = (time.time() - self.t0) / 6.0 * 2 * math.pi
-            with open(TRACE, "a") as f:
-                f.write(json.dumps({"hr": round(78.0 + 12.0 * math.sin(ph), 1),
-                                    "t": time.time()}) + "\n")
+            write_hr(TRACE, round(78.0 + 12.0 * math.sin(ph), 1))
             time.sleep(1.0)
 
 

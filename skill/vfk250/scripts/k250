@@ -1,65 +1,97 @@
-#!/usr/bin/env bash
-# --- help ---
-# k250 — the live control channel, one entry point.
-#
-# Every mid-scene change is a MESSAGE to the running driver (it owns the box's only
-# BLE link, so there is no second client to open). This is the front door:
-#
-#     k250 zero                power to 0 on every live channel, LINK HELD, session alive
-#     k250 resume              back to the pattern's own level
-#     k250 level 34            ch1 to 34%           (level 45 --channel 2 for ch2)
-#     k250 speed 80            lock CHARACTER at box MA 80 (0 slow .. 100 fast)
-#     k250 speed --auto        release it back to the wave
-#     k250 pattern tease       swap the DRIVER's wave mid-run
-#     k250 pattern --list      the launchable waves
-#     k250 kill                zero AND end the run
-#     k250 status              read the last ack; no BLE, no box
-#
-# `k250-zero`, `k250-resume`, `k250-level`, `k250-speed` and `k250-pattern` are thin
-# aliases for the same verbs, for fingers that already know them.
-#
-# ZERO IS NOT STOP. `zero` holds him at nothing and keeps the scene; `kill` (or
-# `k250-stop`, which also connects to a box with no driver) ends it.
-#
-# Exit 0 = the running driver did it. Exit 2 = NO DRIVER ANSWERED: nothing was sent to
-# the box and power is UNCHANGED — that is not a zero, and must never be reported as
-# one. If you need power at zero and no driver is running, that is `k250-stop`.
-# --- end help ---
-set -u
+#!/bin/sh
+''''exec python3 "$0" "$@" # '''
+HELP = """k250 — the one front door. Run it as `k250 ...` (any of bash/sh/python3 works).
 
-# Resolve our own location through symlinks (there is no `readlink -f` on macOS).
-SELF="${BASH_SOURCE[0]}"
-while [ -L "$SELF" ]; do
-  _t="$(readlink "$SELF")"
-  case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
-done
-HERE="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)"
-DIR="${K250_DIR:-$HERE}"
-PY="${K250_PY:-${VK250_PY:-$HOME/.vfk250/bin/python}}"
+  k250 hr                          heart rate NOW (`HR 86 (live, 1s old)` or `NO LIVE HR ...`)
+  k250 game earned 80 300          START an HR game (mode CAP% SECS), in the background; returns at once
+  k250 game status                 is a game running, which stage
+  k250 game stop                   end the game, zero the box, free the strap
+  k250 zero                        PW=0 on every live channel, link held, scene alive
+  k250 level 34                    lift a zero / move ch1 to 34%  (level 45 --channel 2)
+  k250 speed 80 | --auto           lock CHARACTER at box MA 80 / release it
+  k250 pattern tease | --list      swap the driver's wave mid-run / list waves
+  k250 kill                        zero AND end the driver's run
+  k250 status                      read the last ack; no BLE
+  k250 stop                        STOP the box: kill any driver, confirm PW 0 (works with no driver)
+  k250 link                        who owns the box right now (read-only)
+  k250 block --cap 40 --secs 600   launch a detached pattern block (see run_block.py --help)
 
-CMD="${1:-}"
-case "$CMD" in
-  zero|resume|level|speed|pattern|kill|status) shift ;;
-  ""|-h|--help)
-    sed -n '/^# --- help ---$/,/^# --- end help ---$/p' "$SELF" | sed 's/^# \{0,1\}//'
-    exit 0 ;;
-  *)
-    echo "k250: '$CMD' is not a command. Use: zero, resume, level, speed, pattern, kill, status" >&2
-    exit 2 ;;
-esac
+HR game modes: mirror punish earned gate cooldown mixed reverse tour. `--carrier tide` after the
+numbers puts a slow swell under the game. NEVER `cat` the HR file: `k250 hr` is the only way
+to read the heart rate (it refuses a stale one).
 
-if [ ! -f "$DIR/k250_control.py" ]; then
-  echo "k250: CANNOT RUN — k250_control.py not found in $DIR" >&2
-  echo "  nothing was sent to the box; power is UNCHANGED." >&2
-  exit 1
-fi
-if [ ! -x "$PY" ]; then
-  if command -v python3 >/dev/null && python3 -c "import bleak" 2>/dev/null; then
-    PY="$(command -v python3)"
-  else
-    echo "k250: no venv with bleak — set VK250_PY (see the skill's Setup)" >&2
-    exit 1
-  fi
-fi
+ZERO IS NOT STOP. `zero` writes PW=0 and keeps the scene; ticks stay 0 until `level N` or
+`pattern NAME`. `kill` or `stop` ends it. There is no `resume`.
 
-exec "$PY" "$DIR/k250_control.py" "$CMD" "$@"
+Exit 0 = done. Exit 2 = NO DRIVER ANSWERED: nothing was sent, power UNCHANGED, that is not a
+zero. With no driver running, use `k250 stop`.
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+DIR = os.environ.get("K250_DIR") or HERE
+MODES = ("mirror", "punish", "earned", "gate", "cooldown", "mixed", "reverse", "tour")
+CONTROL = ("zero", "level", "speed", "pattern", "kill", "status")
+# verb -> (script, needs the bleak python?)
+OTHER = {"hr": ("hr_feed.py", False), "game": ("hr_session.py", False),
+         "stop": ("k250_stop.py", True), "link": ("link_status.py", False),
+         "block": ("run_block.py", True)}
+ALL = CONTROL + tuple(OTHER)
+
+
+def die(msg, code):
+    sys.stderr.write(msg + "\n")
+    sys.exit(code)
+
+
+def game_args(rest):
+    """`earned 80 300 [--carrier tide]` -> `earned --cap 80 --secs 300 [--carrier tide]`."""
+    def num(x):
+        try:
+            float(x)
+            return True
+        except ValueError:
+            return False
+    if len(rest) >= 3 and rest[0] in MODES and num(rest[1]) and num(rest[2]):
+        return [rest[0], "--cap", rest[1], "--secs", rest[2]] + rest[3:]
+    return rest
+
+
+def bleak_python():
+    p = os.environ.get("K250_PY") or os.environ.get("VK250_PY") \
+        or os.path.expanduser("~/.vfk250/bin/python")
+    if os.access(p, os.X_OK):
+        return p
+    import shutil
+    import subprocess
+    py3 = shutil.which("python3")
+    if py3 and subprocess.run([py3, "-c", "import bleak"], capture_output=True).returncode == 0:
+        return py3
+    die("k250: no venv with bleak — set VK250_PY (see the skill's Setup)", 1)
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    if cmd in ("", "-h", "--help"):
+        print(HELP)
+        return 0
+    if cmd not in ALL:
+        die(f"k250: '{cmd}' is not a command. Use: " + ", ".join(ALL), 2)
+    rest = argv[1:]
+    if cmd in CONTROL:
+        target, py = "k250_control.py", bleak_python()
+        args = [cmd] + rest
+    else:
+        target, needs = OTHER[cmd]
+        py = bleak_python() if needs else sys.executable
+        args = game_args(rest) if cmd == "game" else rest
+    path = os.path.join(DIR, target)
+    if not os.path.isfile(path):
+        die(f"k250: CANNOT RUN — {target} not found in {DIR}\n"
+            "  nothing was sent to the box; power is UNCHANGED.", 1)
+    os.execv(py, [py, path] + args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

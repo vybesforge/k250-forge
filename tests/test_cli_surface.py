@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""The CLI surface: one dispatcher, five aliases, and the verbs they must agree on.
+"""The CLI surface: one dispatcher, four aliases, and the verbs they must agree on.
 
-`scripts/k250` is a bash front door in front of `k250_control.py`, and there are two ways
+`scripts/k250` is a front door (an sh/python3 polyglot: any of `bash k250`, `sh k250`, `python3 k250`
+works -- MM once ran a script with the wrong interpreter) in front of `k250_control.py`, and there are two ways
 for that to rot silently:
 
   * a verb is ADDED to `k250_control.py` and the dispatcher keeps rejecting it — the
@@ -21,13 +22,12 @@ Run: python3 tests/test_cli_surface.py
 import os
 import re
 import subprocess
-import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skill", "vfk250", "scripts")
 DISPATCH = os.path.join(SCRIPTS, "k250")
-ALIASES = {"k250-zero": "zero", "k250-resume": "resume", "k250-level": "level",
+ALIASES = {"k250-zero": "zero", "k250-level": "level",
            "k250-speed": "speed", "k250-pattern": "pattern"}
 
 SCRATCH = tempfile.mkdtemp(prefix="k250-cli-test-")
@@ -56,9 +56,9 @@ def verbs_from_control():
 
 def verbs_from_dispatcher():
     src = open(DISPATCH, encoding="utf-8").read()
-    m = re.search(r"^  ([a-z|]+)\)\s*shift ;;", src, re.M)
-    assert m, "k250: cannot find the verb case"
-    return sorted(m.group(1).split("|"))
+    m = re.search(r"^CONTROL = \(([^)]+)\)", src, re.M)
+    assert m, "k250: cannot find the CONTROL tuple"
+    return sorted(re.findall(r'"([a-z]+)"', m.group(1)))
 
 
 def main():
@@ -94,11 +94,40 @@ def main():
     check("the help text is the header, not script code",
           "set -u" not in out and "BASH_SOURCE" not in out, out[:120])
     check("it warns that zero is not stop", "ZERO IS NOT STOP" in out.upper())
+    check("it names the HR verbs and the never-cat rule",
+          all(w in out for w in ("k250 hr", "k250 game", "NEVER `cat`")), out[:200])
+    for w in ("hr", "game", "stop", "link", "block"):
+        check(f"the help names `{w}`", f"k250 {w}" in out)
+
+    print("\nany interpreter works: python3, bash and sh give the same answer")
+    for interp in ("python3", "bash", "sh"):
+        rc, out = run(interp, DISPATCH, "--help")
+        check(f"`{interp} k250 --help` exits 0 and prints the help", rc == 0 and "k250 hr" in out,
+              f"rc={rc} {out[:80]}")
+        rc, out = run(interp, DISPATCH, "pause")
+        check(f"`{interp} k250 pause` exits 2", rc == 2 and "not a command" in out, f"rc={rc}")
+        rc, out = run(interp, DISPATCH, "hr")
+        check(f"`{interp} k250 hr` prints one honest line, never a bare number",
+              rc == 0 and (out.startswith("HR ") or out.startswith("NO LIVE HR")), out[:80])
+    # (k250_stop.py has no --help: running it TRIES TO STOP THE BOX, so it is checked statically)
+    for name in ("hr_session.py", "run_block.py", "link_status.py", "read_state.py"):
+        for interp in ("bash", "python3"):
+            rc, out = run(interp, os.path.join(SCRIPTS, name), "--help")
+            check(f"`{interp} {name} --help` works", rc == 0 and "usage" in out.lower(),
+                  f"rc={rc} {out[:80]}")
+    for name in ("hr_session.py", "k250_stop.py", "run_block.py", "link_status.py", "read_state.py"):
+        lines = open(os.path.join(SCRIPTS, name), encoding="utf-8").read().split("\n")
+        check(f"{name} carries the sh/python polyglot line (runs under bash or python3)",
+              lines[0].startswith("#!") and lines[1].startswith("''''exec ") and
+              lines[2].startswith("__doc__ = "), lines[1][:40])
 
     print("\nan unknown verb exits 2 -- never 0, never a pretend zero")
     rc, out = run(DISPATCH, "pause")
     check("`k250 pause` exits 2", rc == 2, f"rc={rc}")
     check("it says so rather than doing something", "not a command" in out, out[:120])
+    rc, out = run(DISPATCH, "resume")
+    check("`k250 resume` is gone and exits 2", rc == 2, f"rc={rc}")
+    check("resume is named as not a command", "not a command" in out, out[:120])
     rc, out = run(DISPATCH, "definitely-not-a-verb")
     check("`k250 <nonsense>` exits 2", rc == 2, f"rc={rc}")
 

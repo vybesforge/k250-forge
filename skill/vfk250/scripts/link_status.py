@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read-only K250 ownership snapshot. No scan, FIFO writes, BLE connection or recovery.
+''''exec "$(p=${VK250_PY:-$HOME/.vfk250/bin/python}; [ -x "$p" ] && echo "$p" || echo python3)" "$0" "$@" # '''
+__doc__ = """Read-only K250 ownership snapshot. No scan, FIFO writes, BLE connection or recovery.
 
 Cross-platform. It answers the same two questions on every host -- which driver
 processes own the box, and whether a box is currently connected -- using whatever

@@ -6,9 +6,8 @@ Reads a standard BLE heart-rate strap (service `0x180D`, characteristic `0x2A37`
 Exactly one process may hold the watch link and exactly one may drive the box, so
 there are two roles and they never overlap:
 
-  hr_drive.py --trace FILE            FEED: append `{"hr":N}` samples to FILE so an
-                                      the engine's `mirror` pattern can ride
-                                      them. Writes nothing to the box.
+  hr_drive.py --trace FILE            FEED: keep the latest `{"hr":N,"t":...}` in FILE
+                                      (one sample, overwritten). Writes nothing to the box.
   hr_drive.py --trace F --feed-only   FEED ONLY: the same stream, but explicit — use it
                                       when a pattern is already driving the block.
   hr_drive.py --cap N [--level L]     DRIVER: creep the block's LIVE level up while the
@@ -30,7 +29,6 @@ Safety:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import signal
 import sys
@@ -91,6 +89,7 @@ class Loop:
         self.cap = cap
         self.level = level
         self.last_hr: int | None = None
+        self.recent: list[int] = []      # the last RECENT_N beats; rebuilt each run, never grows
         self.last_hr_at = 0.0
         self._hr_task = None          # strong ref to the reader task (see run())
 
@@ -98,13 +97,15 @@ class Loop:
         print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
     def write_trace(self, hr: int) -> None:
+        """Overwrite the live HR file with THIS beat only — no history."""
         if not self.trace:
             return
         try:
-            with open(self.trace, "a") as fh:
-                fh.write(json.dumps({"hr": int(hr), "t": round(time.time(), 3)}) + "\n")
+            from hr_feed import RECENT_N, write_hr
+            self.recent = (self.recent + [hr])[-RECENT_N:]
+            write_hr(self.trace, hr, self.recent)
         except Exception as e:                 # never raise into the read loop
-            self.log(f"trace write failed: {e}")
+            self.log(f"HR write failed: {e}")
 
     def send_level(self, value: float) -> None:
         """Post a live level to the running block. Clamped to this loop's own cap."""
@@ -112,7 +113,7 @@ class Loop:
             return                             # a pattern is driving; only HR is ours
         n = max(0.0, min(self.cap, value))
         try:
-            k250_control.send("level", level=round(n, 1), channel=0)
+            k250_control.send("level", level=round(n, 1), channel=0, source="hr")
         except Exception as e:
             self.log(f"control write failed: {e}")
 
@@ -248,15 +249,39 @@ def main(argv=None) -> int:
               "(or set VK250_PY).", file=sys.stderr)
         return 2
 
+    # DRIVER mode moves power itself, so it is an HR game: it needs the flat carrier
+    # and the HR lock, same as hr_modes. (--feed-only only reads the strap.)
+    owns = None
+    if not feed_only:
+        st = k250_control.read_driver_state()
+        prob = k250_control.carrier_problem(st.get("patterns") or []) if st else None
+        if prob:
+            print(f"REFUSED: {prob}", file=sys.stderr)
+            return 3
+        owns = k250_control.hr_lock_acquire("hr_drive")
+        if owns is None:
+            h = k250_control.hr_lock_holder() or {}
+            print(f"REFUSED: another heart-rate game is already running "
+                  f"({h.get('who')}, pid {h.get('pid')}). One at a time.", file=sys.stderr)
+            return 3
+
     loop = Loop(trace, feed_only, cap or 100.0, level)
 
+    def stopped():
+        if trace:
+            from hr_feed import mark_stopped
+            mark_stopped(trace)           # the last beat must not read as current
+
     def shutdown(*_):
+        stopped()
+        if owns == "new":
+            k250_control.hr_lock_release()
         if feed_only:
             loop.log("SHUTDOWN — feed-only, leaving the box to the pattern")
             sys.exit(0)
         loop.log("SHUTDOWN — dropping the level to 0")
         try:
-            k250_control.send("level", level=0, channel=0)
+            k250_control.send("level", level=0, channel=0, source="hr")
         except Exception as e:
             loop.log(f"zero on exit FAILED: {e}")
         sys.exit(0)
@@ -267,6 +292,10 @@ def main(argv=None) -> int:
         asyncio.run(loop.run())
     except KeyboardInterrupt:
         shutdown()
+    finally:
+        stopped()
+        if owns == "new":
+            k250_control.hr_lock_release()
     return 0
 
 

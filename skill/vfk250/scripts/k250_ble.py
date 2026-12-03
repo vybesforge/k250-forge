@@ -18,7 +18,7 @@ import time
 # `--limits-show`, the launcher's pattern list, a status read with no box present —
 # was paying it for nothing. Same reasoning as the fast discovery: a driver's idle
 # path should stay cheap, especially on modest hardware.
-from k250_codec import ADDR, NAME, CHR, READ_ALL, SVC
+from k250_codec import ADDR, CHR, READ_ALL, SVC
 
 
 def clean(txt: str) -> str:
@@ -136,14 +136,6 @@ class K250:
             self._repeat[lane] = 0
         self._last[lane] = key
         print("STATE:", json.dumps(obj, ensure_ascii=False), flush=True)
-
-    def flush_repeats(self):
-        """Report any collapsed runs before exit, so the counts are honest."""
-        for lane in ("pw", "state"):
-            if self._repeat.get(lane):
-                print(f"STATE: (previous {lane} repeated x{self._repeat[lane]})",
-                      flush=True)
-                self._repeat[lane] = 0
 
     async def read_pw(self, timeout: float = 1.5):
         """ASK the box what the SELECTED channel's power is. float, or None on silence.

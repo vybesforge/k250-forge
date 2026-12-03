@@ -41,75 +41,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from k250_codec import READ_ALL
 from k250_ble import K250, find
 import k250_play as kp
-from k250_play import PATTERNS, PA_WRITABLE, _major, log, pct
+import k250_control as control
+from k250_play import PATTERNS, _major, log
 
 
 class DualPlayer(kp.Player):
-    """Player with a second ceiling and an atomic select+write per channel."""
+    """Player with a second channel. The select+write atomicity, the per-channel
+    ceilings, the zero hold and the keepalives all live in `Player`; this only adds
+    channel 2's ceiling and refuses the single-channel `w()` entry point."""
 
     def __init__(self, k, hardcap: float, hardcap2: float):
         super().__init__(k, hardcap)
         self.hardcap2 = float(hardcap2)
-        self._lock = asyncio.Lock()
-        self._ma_sent: dict[int, tuple[str, float]] = {}
+        self.ceilings[1] = self.hardcap2
 
-    def hardcap_for(self, ch: int) -> float:
-        return self.hardcap if ch == 0 else self.hardcap2
-
-    async def w_ch(self, ch: int, p: float):
-        """Write power to ONE channel: clamp, slew, then select+PW under lock."""
-        p = max(0.0, min(p, self.hardcap_for(ch)))
-        # PAUSED holds every channel at zero while the link and session stay up;
-        # see kp.Player.w(). Per-channel here because ch2 must never inherit ch1's
-        # numbers — a pause that only caught ch1 would leave ch2 running.
-        if self.paused:
-            p = 0.0
-        else:
-            p = self._scaled(p, ch)
-        p = self._slew_ch(ch, p)
-        if self.stop and p > 0:
-            return
-        v = pct(p)
-        async with self._lock:
-            now = time.time()
-            last = self._pw_sent.get(ch)
-            if last is not None and last[0] == v and (now - last[1]) < self.pw_refresh:
-                return
-            await self.select(ch)
-            self._pw_sent[ch] = (v, now)
-            await self.k.send({"PW": v})
-
-    async def ma_ch(self, ch: int, value: float):
-        """Set the CHARACTER axis on ONE channel, same atomicity and keepalive as PW.
-
-        The value IS the box's own MA (0 slow .. 100 fast) -- no conversion.
-        """
-        if self.ma_lock is not None:          # `speed N` wins over the pattern
-            value = self.ma_lock
-        v = str(int(max(0.0, min(value, self.ma_top))))
-        async with self._lock:
-            now = time.time()
-            last = self._ma_sent.get(ch)
-            if last is not None and last[0] == v and (now - last[1]) < self.pw_refresh:
-                return
-            await self.select(ch)
-            self._ma_sent[ch] = (v, now)
-            await self.k.send({"MA": v})
-
-    # The original single-channel POWER entry point must never be used here —
-    # patterns go through w_ch. (The inherited `watch_control` calls `ma()` for
-    # the live `speed` command, so THAT one fans out per channel instead.)
+    # The single-channel POWER entry point must never be used here —
+    # patterns go through w_ch (via ChanView).
     async def w(self, p: float):
         raise RuntimeError("DualPlayer: call w_ch(ch, p) — w() is disabled")
-
-    async def ma(self, value: float):
-        """Apply the character (MA) to EVERY driven channel.
-
-        The inherited `watch_control` (`speed`) calls this single-channel entry point. A
-        raise here would kill the control task mid-run and leave a live session with no
-        working zero channel, so it fans out per channel instead, exactly like `ma_ch`."""
-        for ch in (self.channels or [0]):
-            await self.ma_ch(ch, value)
 
 
 class ChanView:
@@ -125,7 +74,7 @@ class ChanView:
     # ---- per-channel ----
     @property
     def hardcap(self) -> float:
-        return self._pl.hardcap_for(self._ch)
+        return self._pl.ceiling(self._ch)
 
     # ---- shared, read-only ----
     @property
@@ -141,10 +90,6 @@ class ChanView:
         return self._pl.sweep_period
 
     @property
-    def channel_caps(self) -> dict:
-        return {}          # a page ceiling replaces a per-channel cap
-
-    @property
     def max_rate(self) -> float:
         return self._pl.max_rate
 
@@ -155,9 +100,6 @@ class ChanView:
     # ---- methods ----
     def expired(self) -> bool:
         return self._pl.expired()
-
-    def ma_cap(self) -> float:
-        return self._pl.ma_top
 
     async def w(self, p: float):
         await self._pl.w_ch(self._ch, p)
@@ -219,7 +161,7 @@ async def _zero_reported(k, chans, tries: int = 3) -> bool:
 
 
 async def _play_waves(pl, chans, names, bases, peaks) -> None:
-    """Run the wave(s) for the run's remaining time, swapping ch1's live.
+    """Run the wave(s) for the run's remaining time, swapping them live.
 
     A `pattern` command sets `pl.pattern_next`; THIS loop is the only thing that consumes
     it, so a swap that is not honoured here acks and logs while the wave never changes.
@@ -240,13 +182,22 @@ async def _play_waves(pl, chans, names, bases, peaks) -> None:
                and not pl.expired() and not pl.pattern_next):
             await asyncio.sleep(0.05)
         if pl.pattern_next and not pl.stop and not pl.expired():
-            names[0], pl.pattern_next = pl.pattern_next, None
+            # A swap reaches EVERY driven channel unless one was named. Each channel keeps
+            # its own base/peak/ceiling — only the wave changes.
+            want = getattr(pl, "pattern_next_chans", None)
+            for i, ch in enumerate(chans):
+                if want is None or ch in want:
+                    names[i] = pl.pattern_next
+            pl.pattern_next = None
+            pl.pattern_next_chans = None
+            getattr(pl, "publish_state", lambda: None)()
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             left = max(0.0, pl.deadline - time.time())
-            log(f"PLAY {names[0]} base={bases[0]}% peak={peaks[0]}% "
-                f"secs={left:.0f}  (swapped live)")
+            for i, ch in enumerate(chans):
+                log(f"PLAY {names[i]} base={bases[i]}% peak={peaks[i]}% "
+                    f"secs={left:.0f} (ch{ch + 1}, swapped live)")
             continue
         # a wave finished on its own (or raised): cancel the rest and surface a
         # REAL error; otherwise the run simply ended its full length
@@ -302,6 +253,14 @@ async def main() -> int:
         errs.append("ch1 base/peak exceeds hardcap")
     if dual and max(a.base2, a.peak2) > a.hardcap2:
         errs.append("ch2 base2/peak2 exceeds hardcap2")
+    held = control.hr_lock_holder()
+    if held:
+        bad = control.carrier_problem([a.pattern] + ([a.pattern2] if dual else []))
+        if bad:
+            errs.append(f"a heart-rate game ({held.get('who')}) owns the power right now; "
+                        f"start with --pattern {control.HR_CARRIER}"
+                        + (f" --pattern2 {control.HR_CARRIER}" if dual else "")
+                        + " (or tide), or stop the game first")
     if errs:
         print("REFUSED: " + "; ".join(errs), file=sys.stderr, flush=True)
         return 2
@@ -339,8 +298,8 @@ async def main() -> int:
             log("!! READ TIMEOUT, not a version problem — wake the box and retry.")
             return 1
         if _major(_fv) != "2":
-            log(f"!! REFUSING TO DRIVE: firmware {_fv} is not 2.x — 1.x is NOT supported,")
-            log(f"!! and the box ships with v1.08. Update it: {FW}")
+            log(f"!! REFUSING TO DRIVE: firmware {_fv} is not 2.x — this driver requires 2.x.")
+            log("!! Update it: https://www.kinkstore.com/estim/firmware/")
             return 1
 
         pl = DualPlayer(k, a.hardcap, a.hardcap2)
@@ -407,8 +366,8 @@ async def main() -> int:
             pl.level_ref[1] = float(a.peak2) if a.peak2 and a.peak2 > 0 else 100.0
             pl.level_now[1] = float(a.peak2 or 0.0)
 
-        # Same pause/zero channel as the single-channel driver: drop both channels
-        # to nothing mid-scene without tearing down the link.
+        # Same control channel as the library Player: mid-scene zero/level/kill
+        # without tearing down the link.
         ctl = asyncio.create_task(pl.watch_control())
 
         def sigint(*_):
@@ -431,6 +390,8 @@ async def main() -> int:
         if dual:
             log(f"PLAY {a.pattern2} base={a.base2}% peak={a.peak2}% secs={a.secs} (ch2)")
         rc = 0
+        pl.patterns_running = names     # the SAME list _play_waves updates on a swap
+        pl.publish_state()              # so an HR game can see what it would share with
         try:
             await _play_waves(pl, chans, names, bases, peaks)
         except Exception as e:
@@ -443,6 +404,7 @@ async def main() -> int:
         finally:
             ctl.cancel()
             pl.stop = True
+            control.clear_driver_state()
             driven = list(pl.channels)
             confirmed = False
             try:
@@ -451,7 +413,7 @@ async def main() -> int:
                 await asyncio.sleep(0.4)
                 async with pl._lock:
                     for ch in driven:
-                        await pl.select(ch)
+                        await pl.select(ch, force=True)
                         await k.send({"PW": "0"})
                         await asyncio.sleep(0.15)
                 # The box must REPORT zero — the writes going out over a live link

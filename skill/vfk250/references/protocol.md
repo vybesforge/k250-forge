@@ -1,101 +1,55 @@
-# K250-4S protocol reference
+# K250-4S protocol (load only when debugging)
 
-BLE device name `Kx250-4S`. The address is random/static and changes on every power-cycle —
-never record or hardcode a MAC; discover by name.
-
-## Host → device writes (compact JSON on the write characteristic)
+BLE name `Kx250-4S`; the address changes on every power-cycle — discover by name, never hardcode.
+One characteristic `086e0001-7935-0d3a-ca91-bfb0c8c34043` (write + notify), compact JSON. A read
+is the same key with an empty value. fw **2.x only** (anything else is refused; so is a missing `FV`).
 
 | key | meaning | value |
 |---|---|---|
-| `PW` | Power, on the channel selected by `AC` | `"0".."100"`, the percent itself. **The dangerous direction is x100** — a 30 % run would be 0.3 %. Software cannot check it (read-all does not report `PW`), so re-check this axis first after any firmware change. |
-| `MA` | Multi-Adjust = the character axis | `"0".."100"`: `0` SLOW, `100` FAST |
-| `PA` | The box's **Pattern** slots, array of 4 — see the naming table below. NOT Pulse Adjust | writes refused; the value is junk |
-| `AC` | Selected/active channel | `"0".."3"` — refused for an unplugged channel |
-| `MP` | Master power cap (box UI `L-05`..`L-100`) | caps every channel regardless of software |
-| `CA` | Per-channel status | `["Active","Unplugged",...]` — request it explicitly: `{"CA": ""}` |
-| `GP` | Pattern list (dropdown source) | read it, never assume it — it changes between firmware |
-| `FV` | Firmware version (read-only) | e.g. `"2.00.09--v2.00.09"` |
-| `BC` | Battery % | integer |
-| `ER` | Error code | `"0"` normal |
+| `PW` | power on the channel `AC` selected | `"0".."100"`, the percent itself. Not in read-all: ask `{"PW":""}` |
+| `MA` | Multi-Adjust, the character axis | `"0".."100"`: 0 slow, 100 fast |
+| `AC` | selected channel | `"0".."3"`; refused if unplugged |
+| `CA` | per-channel status | `["Active","Unplugged",..]` — the ONLY plug truth; ask it explicitly |
+| `MP` | master power cap (box `L-05..L-100`) | caps everything in hardware |
+| `PA`, `GP` | pattern slots / pattern list | **not settable, not truthful** (below) |
+| `FV`,`BC`,`ER` | firmware, battery %, error text | read-only |
 
-Device → host: every accepted write is echoed as a one-key JSON object (`STATE: {"PW": 45}`);
-a read-all returns the combined state object.
+Every accepted write is echoed as a one-key object (`{"PW": 45}`).
 
-This driver is **2.x only**: it refuses any firmware whose major is not 2, and refuses outright
-when `FV` never arrives.
+## The box's own pattern: set by hand, cannot be read or set over BLE
+Checked again on fw 2.00.09 (2026-12-02), box on `Stroke`: `PA` always reads `["Rhythm","UNPLUG'D",..]`
+whatever the box shows. 14 write forms (array of 4, plain string, 1-element list, GP index as int/str,
+object, `PA`+`AC` together, `GP` write, unknown keys `PT`/`PN`/`PR`) were all answered with that same
+constant `PA` (or the unchanged `GP` list, or `{}`), and changed nothing — a control `MA` write latched
+in the same session. So: the wearer sets the pattern to **Stroke** on the box, and sets **Ramp Time to
+0** (also not reachable over BLE; otherwise a power rise lags ~1 s). Blank slot rejects power; never Manual.
+Same result on 2.00.08b in October. Only v1 firmware accepted `PA` (support dropped).
 
-## Channel semantics
+## Behaviour that bites
+- `PW`/`MA` are held per channel. Several channels = `AC` then write, atomic under one lock.
+- Plug detection: `CA` only. `AC=n` is refused while n is unplugged.
+- The box powers itself OFF after ~10 min at PW 0 (keepalive zeros don't count). Park at PW 1.
+- Two names collide: wire `PA` = the box's **Pattern**; the box's **Pulse Adjust** is not mapped at all.
+- A value over 100 clamps and sits there silently (`tests/test_speed_axis.py` pins the axis).
 
-- `PW`/`MA` writes apply to the channel selected by `AC`. Multi-channel driving = alternate
-  `AC` then write, serialized so select+write is atomic.
-- The box HOLDS `PW` and `MA` per channel once written. A PATTERN CHANGE (`PA`) zeroes that
-  channel's power and frequency.
-- A BLANK pattern slot rejects power writes (echoes `{"PW": 0}`). A slot set to one of the box's
-  own waveforms runs that generator, and **that is the state `MA` dials** — set every driven
-  channel's slot **by hand** to **`Stroke`** (`Intense` as fallback). Not `Manual`: it is the
-  wrong slot for this driver, and the character axis then has nothing to act on.
-- **Plug detection: only `CA` is authoritative.** Ask it explicitly. `PA` says `UNPLUG'D` for
-  channels `CA` calls `Active`, and every `PA` slot reads `Rhythm` whatever is selected — so
-  neither is a read of anything; ask the wearer.
-- `AC=n` is refused while channel n is unplugged.
-- One message slot: `control.json` holds a single message, so back-to-back posts clobber each
-  other — wait for each ack.
+## Our side
+- Control = append-only queue: `control/NNNNNNNNN.json` per message, `ack/NNNNNNNNN.json` per ack. The
+  driver reads in seq order, `kill` first; any `level` lifts a `zero`; nothing lifts a `kill`. `pattern`
+  swaps every driven channel (`--channel N` for one). `control.json`/`control-ack.json` mirror the latest.
+- `driver-state.json` = what the driver plays; `hr-game.lock` = a game owns the power (carriers: flat, tide).
+- One ceiling per channel (`--cap`/`--cap2`), applied once at the final write under the lock, after scaling
+  and slew, floored to an integer (12.6 → 12). AC is re-sent every ~2 s and on every zero; MA after `speed`.
 
-## Character: one axis, and it is the box's
+## Connection
+- Advertises only while awake with the LCD on (**Options → Remote App Control**); asleep = invisible.
+- On connect: subscribe, send read-all, WAIT for `FV` (re-ask every ~3 s, up to ~12 s).
+- One BLE client at a time. `link_status.py` answers "is a driver running / is the box connected" on
+  Linux (BlueZ), Windows (WinRT: a PnP node exists only while CONNECTED) and macOS.
+- Windows venv python: `$HOME\.vfk250\Scripts\python.exe` (set `$env:VK250_PY`).
 
-`PW` and `MA` are both the box's own `0..100`, sent as the number written — no scaling, no apex
-of our own, no inversion. `k250_control.py speed N` sends that number and the ack echoes it
-(`SPEED -> 50 locked`).
-
-The one way to get it wrong: nothing rescales, so a value over the top just clamps and sits
-there, silently. `tests/test_speed_axis.py` asserts no MA literal in the engine is over the axis.
-
-### Three names that collide
-
-| on the BOX | on the wire | range | what it is |
-|---|---|---|---|
-| **Pattern** — Rhythm, Stroke, Manual, Climb, … | `PA` (array of 4 names) | — | which of the BOX's own waveforms runs |
-| **Multi Adjust** | `MA` | `"0".."100"` | the character / frequency dial |
-| **Pulse Adjust** | *not mapped* | `-100 … 0 … +100` | a second character dial |
-| Power | `PW` | `"0".."100"` | the level |
-
-So the wire key `PA` is the box's **Pattern**, while the box's **PA** is **Pulse Adjust**. Read
-the column, not the letters — the collision is the firmware's, not ours.
-
-- The box's **Pattern** cannot be read or written over BLE: set it by hand.
-- **Pulse Adjust** is not reachable over BLE: no key carries it.
-
-## Connection lifecycle
-
-- The box advertises only while awake with the LCD on (**Options → Remote App Control**). A
-  sleeping box is invisible: not connected ≠ off.
-- On connect: subscribe to notifications, send read-all, and WAIT for `FV` before trusting any
-  axis (early partial replies can be empty). Re-ask every ~3 s for up to ~12 s before declaring
-  a read timeout.
-- ONE BLE client at a time; two concurrent drivers corrupt each other's channel selection. Check
-  ownership first (`link_status.py`).
-- Host support — Linux (BlueZ), Windows (WinRT through bleak) and macOS, all three verified.
-  `link_status.py` answers the same two questions on each (running driver processes; is the box
-  connected) with the platform's own tools. On Windows a Bluetooth PnP node exists only while
-  the peripheral is CONNECTED, so that listing IS the live-link signal; a non-paired Web
-  Bluetooth link is invisible to it.
-
-## The BlueZ wedge (and why the cycle is ×3)
-
-After **any** connect/disconnect the adapter can wedge. The signature: bleak raises
-`org.bluez.Error.InProgress` on the *next* scan while BlueZ still reports `Discovering: no`,
-and `find()` then fails in ~2 s regardless of the timeout — so it reads as "the device is
-gone" when the adapter is the thing that is stuck.
-
-Fix, **before every block or HR attempt, not after it breaks**:
-
-```bash
-for i in 1 2 3; do bluetoothctl power off; sleep 2; bluetoothctl power on; sleep 2; done
-```
-
-Three times, not one — the controller can re-enumerate while it cycles (the Realtek 0bda:a760 on
-this box went hci4→hci8→hci10→hci0), which is why a single pass does not stick. It drops the box
-link, so redo the block afterwards — and note the
-wedge *returns* after the strap drops mid-scene, so a second HR attempt needs the cycle
-again. A strap that is plainly visible in discovery but will not connect is this, almost
-always.
+## The BlueZ wedge (why the adapter cycle is ×3)
+After any connect/disconnect, bleak can raise `org.bluez.Error.InProgress` on the next scan while BlueZ
+says `Discovering: no`; `find()` then fails in ~2 s and looks like "box gone". `run_block.py` cycles the
+adapter ×3 on Linux when IDLE (the controller can re-enumerate mid-cycle, so one pass doesn't stick;
+`K250_SKIP_ADAPTER_CYCLE=1` skips). It drops every link, so never mid-scene. A strap visible in discovery
+but refusing to connect is this, almost always.

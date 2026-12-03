@@ -171,14 +171,13 @@ def test_there_is_no_second_axis():
 # ------------------------------------------------------------------- firmware
 def test_v2_only():
     print("\nthe axes are constants now, because there is only one firmware")
-    check("the box refuses PA writes", play.PA_WRITABLE is False)
     check("the per-firmware table is gone", not hasattr(play, "FW_AXES"))
     check("the per-firmware helpers are gone",
           not any(hasattr(play, n) for n in
                   ("ma_box_max_for", "pw_scale_for", "pa_writable_for")))
     check("a 2.x major is what this driver accepts",
           play._major("2.00.09--v2.00.09") == "2")
-    check("a 1.x box is refused (it must be updated first)", play._major("1.00.05") != "2")
+    check("a non-2.x major is refused", play._major("1.00.05") != "2")
     check("a missing FV is refused too", play._major("") == "")
 
 
