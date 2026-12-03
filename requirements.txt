@@ -1,0 +1,11 @@
+# vfk250 — the DRIVER's dependencies.
+#
+#   python3 -m venv ~/.vfk250 && ~/.vfk250/bin/pip install -r requirements.txt
+#
+# That is the whole list: the skill's scripts are the stdlib plus bleak. Pin the
+# majors — bleak's API has been stable across 0.x/1.x but not its package metadata,
+# so a range is safer than a ceiling.
+#
+# Driver only: no web-bridge packages belong here.
+
+bleak>=0.22,<2

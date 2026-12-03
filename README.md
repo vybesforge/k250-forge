@@ -1,19 +1,16 @@
 # vfk250
 
-**Drive the Kink K250-4S e-stim box from an AI agent or a browser** — single or
-dual channel, with hard safety rails.
+**A [Hermes](https://hermes-agent.nousresearch.com/docs) skill that drives a Kink K250-4S
+e-stim box over BLE** — single or dual channel, with hard safety rails.
 
-Two halves, one repo:
+Drop [`skill/vfk250/`](skill/vfk250/) into a Hermes profile's skills directory and the
+agent can drive the box. The front door is `scripts/k250` (Linux/macOS: `bash`, `sh` or
+`python3`; Windows: `k250.cmd` or `py scripts\k250 ...`).
 
-| | what | who it's for |
-|---|---|---|
-| [`skill/vfk250/`](skill/vfk250/) | A [Hermes Agent](https://hermes-agent.nousresearch.com/docs) skill: lean V2 driver manual + self-contained scripts | any Hermes profile — drop it in the skills directory and the agent can drive the box |
-| [`web/`](web/) | Companion web app: FastAPI bridge + single-page UI (chat personas, per-channel ceilings, stim queue, portrait generation) | anyone — runs standalone, no Hermes required |
-
-This repo holds the BLE driver, the Hermes skill, and the companion web UI
-(Apache-2.0, see [NOTICE](NOTICE)). Firmware **2.x only**. The front door for the
-skill is `scripts/k250` (Linux/macOS: `bash`, `sh` or `python3`; Windows: `k250.cmd`
-or `py scripts\k250 ...`).
+The engine layer (BLE client, codec, 65-pattern waveform engine, stop) comes
+from [k250-forge](https://github.com/vybesforge/k250-forge) (Apache-2.0, see
+[NOTICE](NOTICE)), which also hosts the companion web UI. This repo is the skill
+and its tests; it does not ship a web app.
 
 V2 adds:
 
@@ -38,11 +35,8 @@ V2 adds:
   check and the stop use whichever the host offers (`/proc` + `bluetoothctl`,
   the CIM process list + the present Bluetooth PnP tree, or `ps -eo` +
   `system_profiler`); the driver itself is one code path everywhere.
-- **Loopback by default** — the web bridge listens on `127.0.0.1` and gates
-  state-changing requests on `Origin`; exposing it past loopback is deliberate
-  and, being unauthenticated, yours to protect. A stop is CONFIRMED only when the
-  box echoes `PW=0`, and a driver that can't confirm zero exits with an
-  unconfirmed-zero code rather than claiming success.
+- A stop is CONFIRMED only when the box echoes `PW=0`, and a driver that can't confirm
+  zero exits with an unconfirmed-zero code rather than claiming success.
 
 ## The safety contract
 
@@ -97,7 +91,6 @@ Before publishing any change: [`docs/ON-THE-BOX.md`](docs/ON-THE-BOX.md) — the
 Testing 4.x end to end: run the suite (`K250_SKIP_ADAPTER_CYCLE=1 K250_TOUR_TEST=1; for t in tests/test_*.py; do python3 "$t" || echo FAIL $t; done`)
 and then `docs/ON-THE-BOX.md`, which is the gate. Nothing here drives the radio.
 Protocol details and firmware traps: [`skill/vfk250/references/protocol.md`](skill/vfk250/references/protocol.md).
-Web app setup: [`web/README.md`](web/README.md).
 
 ## Hardware
 

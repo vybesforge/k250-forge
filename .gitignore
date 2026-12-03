@@ -4,8 +4,3 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
-web/.ceilings
-web/.active_profile
-web/assets/*
-!web/assets/README.md
-web/config.local.yaml
